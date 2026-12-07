@@ -52,13 +52,17 @@ class ChannelCostController extends Controller
             ->withQueryString();
 
         $channelNameMap = [];
+        $channelMultiplierMap = [];
         foreach ($channels as $ch) {
             $channelNameMap[$ch['id']] = $ch['name'];
+            $channelMultiplierMap[$ch['id']] = (float) $ch['upstream_multiplier'];
         }
 
         return response()->view('admin.channel-costs', [
             'channels' => $channels,
             'channelNameMap' => $channelNameMap,
+            'channelMultiplierMap' => $channelMultiplierMap,
+            'localCostMultiplier' => ChannelCostRecord::LOCAL_COST_MULTIPLIER,
             'candidateModels' => $candidateModels,
             'recordedModels' => $recordedModels,
             'comparisonRows' => $board['rows'],
@@ -84,6 +88,7 @@ class ChannelCostController extends Controller
             'queried_at' => 'required|string|max:32',
             'model_name' => 'nullable|string|max:255',
             'upstream_cost' => 'nullable|numeric|min:0|max:10000000',
+            'upstream_multiplier' => 'nullable|numeric|min:0|max:1000',
         ]);
 
         try {
@@ -97,6 +102,10 @@ class ChannelCostController extends Controller
 
         $channelId = (int) $data['channel_id'];
         $modelName = trim((string) ($data['model_name'] ?? ''));
+        $savedMultiplier = $this->service->getChannelMultiplier($channelId);
+        $appliedMultiplier = (isset($data['upstream_multiplier']) && $data['upstream_multiplier'] !== '')
+            ? (float) $data['upstream_multiplier']
+            : $savedMultiplier;
 
         $channelModels = $this->service->listChannelModels(
             $channelId,
@@ -106,6 +115,7 @@ class ChannelCostController extends Controller
 
         $usage = null;
         $metrics = null;
+        $effectiveUpstream = null;
         if ($modelName !== '') {
             $usage = $this->service->queryLocalUsage(
                 $channelId,
@@ -114,9 +124,13 @@ class ChannelCostController extends Controller
                 $window['window_end_at']
             );
             if (isset($data['upstream_cost']) && $data['upstream_cost'] !== '') {
+                $effectiveUpstream = ChannelCostRecord::applyUpstreamMultiplier(
+                    (float) $data['upstream_cost'],
+                    $appliedMultiplier
+                );
                 $metrics = ChannelCostRecord::calculateMetrics(
                     (float) $usage['local_cost'],
-                    (float) $data['upstream_cost'],
+                    $effectiveUpstream,
                     (int) $usage['total_tokens'],
                     (int) $usage['cache_tokens'],
                     (int) $usage['total_input_tokens']
@@ -131,6 +145,10 @@ class ChannelCostController extends Controller
                 'end' => $window['window_end_at']->format('Y-m-d H:i:s'),
                 'label' => $window['label'],
             ],
+            'local_multiplier' => ChannelCostRecord::LOCAL_COST_MULTIPLIER,
+            'channel_multiplier' => $savedMultiplier,
+            'applied_multiplier' => $appliedMultiplier,
+            'effective_upstream_cost' => $effectiveUpstream,
             'channel_models' => $channelModels,
             'usage' => $usage,
             'metrics' => $metrics,
@@ -187,6 +205,8 @@ class ChannelCostController extends Controller
 
         return response()->json([
             'parsed' => $parsed,
+            'local_multiplier' => ChannelCostRecord::LOCAL_COST_MULTIPLIER,
+            'channel_multiplier' => $this->service->getChannelMultiplier($channelId),
             'channel_models' => $channelModels,
             'local_usage_by_model' => $localUsageByModel,
             'existing_models' => $existingModels,
@@ -252,6 +272,8 @@ class ChannelCostController extends Controller
                 'end_input' => $window['window_end_at']->format('Y-m-d\TH:i'),
                 'label' => $window['label'],
             ],
+            'local_multiplier' => ChannelCostRecord::LOCAL_COST_MULTIPLIER,
+            'channel_multiplier' => $this->service->getChannelMultiplier($channelId),
             'channel_models' => $channelModels,
             'local_usage_by_model' => $localUsageByModel,
             'existing_models' => $existingModels,
@@ -259,7 +281,7 @@ class ChannelCostController extends Controller
     }
 
     /**
-     * 批量确认导入 CSV 汇总记录；我方消费全部由服务端按原窗口重新聚合。
+     * 批量确认导入 CSV 汇总记录；我方消费与上游渠道倍率折算全部由服务端核算。
      */
     public function import(Request $request)
     {
@@ -271,11 +293,13 @@ class ChannelCostController extends Controller
             }],
             'window_start_at' => 'required|string|max:32',
             'window_end_at' => 'required|string|max:32',
+            'upstream_multiplier' => 'nullable|numeric|min:0|max:1000',
             'duplicate_mode' => 'nullable|in:update,skip,create',
             'note' => 'nullable|string|max:500',
             'items' => 'required|array|min:1|max:200',
             'items.*.model_name' => 'required|string|max:255',
-            'items.*.upstream_cost' => 'required|numeric|min:0|max:10000000',
+            'items.*.upstream_raw_cost' => 'required_without:items.*.upstream_cost|nullable|numeric|min:0|max:10000000',
+            'items.*.upstream_cost' => 'required_without:items.*.upstream_raw_cost|nullable|numeric|min:0|max:10000000',
             'items.*.upstream_request_count' => 'nullable|integer|min:0|max:100000000',
             'items.*.upstream_tokens' => 'nullable|integer|min:0',
             'items.*.note' => 'nullable|string|max:500',
@@ -283,11 +307,17 @@ class ChannelCostController extends Controller
             'channel_id.required' => '请选择上游渠道。',
             'window_start_at.required' => '请填写统计开始时间。',
             'window_end_at.required' => '请填写统计结束时间。',
+            'upstream_multiplier.numeric' => '上游渠道倍率必须是有效数字。',
+            'upstream_multiplier.min' => '上游渠道倍率不能为负数。',
+            'upstream_multiplier.max' => '上游渠道倍率不能超过 1000。',
             'items.required' => '请至少勾选一个模型进行导入。',
             'items.min' => '请至少勾选一个模型进行导入。',
             'items.*.model_name.required' => '所选条目缺少我方模型名称。',
-            'items.*.upstream_cost.required' => '所选条目缺少上游消费金额。',
+            'items.*.upstream_raw_cost.required_without' => '所选条目缺少上游消费金额。',
+            'items.*.upstream_cost.required_without' => '所选条目缺少上游消费金额。',
+            'items.*.upstream_raw_cost.numeric' => '上游消费金额必须是有效数字。',
             'items.*.upstream_cost.numeric' => '上游消费金额必须是有效数字。',
+            'items.*.upstream_raw_cost.min' => '上游消费金额不能为负数。',
             'items.*.upstream_cost.min' => '上游消费金额不能为负数。',
         ]);
 
@@ -305,13 +335,18 @@ class ChannelCostController extends Controller
                 ->withInput();
         }
 
+        $upstreamMultiplier = (isset($data['upstream_multiplier']) && $data['upstream_multiplier'] !== '')
+            ? (float) $data['upstream_multiplier']
+            : null;
+
         $stats = $this->service->importBatch(
             (int) $data['channel_id'],
             $window['window_start_at'],
             $window['window_end_at'],
             $data['items'],
             (string) ($data['duplicate_mode'] ?? 'update'),
-            $data['note'] ?? null
+            $data['note'] ?? null,
+            $upstreamMultiplier
         );
 
         $parts = [];
@@ -331,8 +366,9 @@ class ChannelCostController extends Controller
                 'model_name' => $request->input('filter_model_name'),
             ]))
             ->with('status', sprintf(
-                'CSV 导入完成（%s，窗口 %s，约 %d 天）：%s。',
+                'CSV 导入完成（%s，上游倍率 ×%s，窗口 %s，约 %d 天）：%s。',
                 $stats['channel_name'],
+                rtrim(rtrim(number_format($stats['upstream_multiplier'], 4, '.', ''), '0'), '.'),
                 $window['label'],
                 $stats['window_days'],
                 implode('、', $parts) ?: '无变更'
@@ -361,6 +397,7 @@ class ChannelCostController extends Controller
             }],
             'model_name' => 'required|string|max:255',
             'upstream_cost' => 'required|numeric|min:0|max:10000000',
+            'upstream_multiplier' => 'nullable|numeric|min:0|max:1000',
             'note' => 'nullable|string|max:500',
         ], [
             'channel_id.required' => '请选择上游渠道。',
@@ -369,7 +406,14 @@ class ChannelCostController extends Controller
             'upstream_cost.required' => '请输入上游最近 7 天消费金额。',
             'upstream_cost.numeric' => '上游消费金额必须是有效数字。',
             'upstream_cost.min' => '上游消费金额不能为负数。',
+            'upstream_multiplier.numeric' => '上游渠道倍率必须是有效数字。',
+            'upstream_multiplier.min' => '上游渠道倍率不能为负数。',
+            'upstream_multiplier.max' => '上游渠道倍率不能超过 1000。',
         ]);
+
+        $upstreamMultiplier = (isset($data['upstream_multiplier']) && $data['upstream_multiplier'] !== '')
+            ? (float) $data['upstream_multiplier']
+            : null;
 
         $record = $this->service->createRecord(
             (int) $data['channel_id'],
@@ -377,13 +421,15 @@ class ChannelCostController extends Controller
             (string) $data['queried_at'],
             (float) $data['upstream_cost'],
             $data['note'] ?? null,
-            ChannelCostRecord::DEFAULT_WINDOW_DAYS
+            ChannelCostRecord::DEFAULT_WINDOW_DAYS,
+            $upstreamMultiplier
         );
 
         $metrics = $record->metrics();
         $profitRateText = $metrics['profit_rate'] === null
             ? '我方同期无消费'
             : '利润率 ' . number_format($metrics['profit_rate'], 2) . '%';
+        $multText = rtrim(rtrim(number_format((float) $record->upstream_multiplier, 4, '.', ''), '0'), '.');
 
         return redirect()
             ->route('admin.channel-costs', array_filter([
@@ -391,15 +437,97 @@ class ChannelCostController extends Controller
                 'model_name' => $request->input('filter_model_name'),
             ]))
             ->with('status', sprintf(
-                '已保存「%s · %s」最近 %d 天成本比对：我方 $%s，上游 $%s，毛利 $%s（%s）。',
+                '已保存「%s · %s」最近 %d 天成本比对（上游倍率 ×%s）：我方 $%s，上游 $%s，毛利 $%s（%s）。',
                 $record->channel_name,
                 $record->model_name,
                 $record->window_days,
+                $multText,
                 number_format($record->local_cost, 4),
                 number_format($record->upstream_cost, 4),
                 number_format($metrics['profit'], 4),
                 $profitRateText
             ));
+    }
+
+    /**
+     * 单独保存某个渠道的上游倍率到数据库（供手工录入/CSV 面板即时保存使用）。
+     */
+    public function saveChannelMultiplier(Request $request)
+    {
+        $data = $request->validate([
+            'channel_id' => ['bail', 'required', 'integer', 'min:1', function ($attribute, $value, $fail) {
+                if (!$this->service->channelExistsForConfig((int) $value)) {
+                    $fail('所选渠道不存在，请重新选择。');
+                }
+            }],
+            'upstream_multiplier' => 'required|numeric|min:0|max:1000',
+        ], [
+            'channel_id.required' => '请选择上游渠道。',
+            'upstream_multiplier.required' => '请输入渠道上游倍率。',
+            'upstream_multiplier.numeric' => '上游渠道倍率必须是有效数字。',
+            'upstream_multiplier.min' => '上游渠道倍率不能为负数。',
+            'upstream_multiplier.max' => '上游渠道倍率不能超过 1000。',
+        ]);
+
+        $channelId = (int) $data['channel_id'];
+        $saved = $this->service->saveChannelMultiplier($channelId, (float) $data['upstream_multiplier']);
+        $channelName = $this->service->resolveChannelName($channelId);
+        $multText = rtrim(rtrim(number_format((float) $saved->upstream_multiplier, 4, '.', ''), '0'), '.');
+        $message = "已保存渠道「{$channelName}」的上游倍率为 ×{$multText}。";
+
+        if ($request->expectsJson()) {
+            return response()->json([
+                'channel_id' => $channelId,
+                'channel_name' => $channelName,
+                'upstream_multiplier' => (float) $saved->upstream_multiplier,
+                'message' => $message,
+            ])->header('Cache-Control', 'no-store, private');
+        }
+
+        return redirect()
+            ->route('admin.channel-costs', array_filter([
+                'channel_id' => $request->input('filter_channel_id'),
+                'model_name' => $request->input('filter_model_name'),
+            ]))
+            ->with('status', $message);
+    }
+
+    /**
+     * 批量保存多个渠道的上游倍率配置。
+     */
+    public function saveChannelMultipliers(Request $request)
+    {
+        $data = $request->validate([
+            'multipliers' => 'required|array|min:1|max:500',
+            'multipliers.*' => 'required|numeric|min:0|max:1000',
+        ], [
+            'multipliers.required' => '请至少填写一个渠道的倍率。',
+            'multipliers.*.required' => '渠道倍率不能为空。',
+            'multipliers.*.numeric' => '渠道倍率必须是有效数字。',
+            'multipliers.*.min' => '渠道倍率不能为负数。',
+            'multipliers.*.max' => '渠道倍率不能超过 1000。',
+        ]);
+
+        $valid = [];
+        foreach ($data['multipliers'] as $rawChannelId => $rawMultiplier) {
+            if (!ctype_digit((string) $rawChannelId) || (int) $rawChannelId <= 0) {
+                return back()->withErrors(['multipliers' => '包含无效的渠道 ID。'])->withInput();
+            }
+            $channelId = (int) $rawChannelId;
+            if (!$this->service->channelExistsForConfig($channelId)) {
+                return back()->withErrors(['multipliers' => "渠道 #{$channelId} 不存在。"])->withInput();
+            }
+            $valid[$channelId] = (float) $rawMultiplier;
+        }
+
+        $savedCount = $this->service->saveChannelMultipliers($valid);
+
+        return redirect()
+            ->route('admin.channel-costs', array_filter([
+                'channel_id' => $request->input('filter_channel_id'),
+                'model_name' => $request->input('filter_model_name'),
+            ]))
+            ->with('status', "已保存 {$savedCount} 个渠道的上游倍率配置。");
     }
 
     public function recalculate(Request $request, int $record)

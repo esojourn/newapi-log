@@ -2,7 +2,9 @@
 
 namespace Tests\Feature;
 
+use App\Models\ChannelCostMultiplier;
 use App\Models\ChannelCostRecord;
+use App\Support\Quota;
 use Carbon\Carbon;
 use Illuminate\Database\Schema\Blueprint;
 use Illuminate\Http\UploadedFile;
@@ -90,7 +92,7 @@ class ChannelCostsTest extends TestCase
         // 1. 路由表守护：ChannelCostController 的全部路由必须挂在 admin 中间件下
         $controllerRoutes = collect(app('router')->getRoutes()->getRoutes())
             ->filter(fn ($route) => str_contains((string) $route->getActionName(), 'ChannelCostController@'));
-        $this->assertGreaterThanOrEqual(8, $controllerRoutes->count());
+        $this->assertGreaterThanOrEqual(10, $controllerRoutes->count());
         foreach ($controllerRoutes as $route) {
             $this->assertContains('admin', $route->gatherMiddleware(), '路由缺少 admin 中间件: ' . $route->uri());
         }
@@ -107,6 +109,13 @@ class ChannelCostsTest extends TestCase
             $this->post('/admin/channel-costs/csv-preview', ['channel_id' => 1])->assertRedirect('/admin/login');
             $this->post('/admin/channel-costs/batch-preview', ['channel_id' => 1])->assertRedirect('/admin/login');
             $this->post('/admin/channel-costs/import', ['channel_id' => 1])->assertRedirect('/admin/login');
+            $this->postJson('/admin/channel-costs/channel-multiplier', [
+                'channel_id' => 1,
+                'upstream_multiplier' => '0.5',
+            ])->assertRedirect('/admin/login');
+            $this->post('/admin/channel-costs/channel-multipliers', [
+                'multipliers' => [1 => '0.5'],
+            ])->assertRedirect('/admin/login');
             $this->post("/admin/channel-costs/{$existing->id}/recalculate")->assertRedirect('/admin/login');
             $this->post('/admin/channel-costs/999999/recalculate')->assertRedirect('/admin/login');
             $this->delete("/admin/channel-costs/{$existing->id}")->assertRedirect('/admin/login');
@@ -167,15 +176,20 @@ class ChannelCostsTest extends TestCase
         $this->assertSame('2026-12-08 00:00:00', $record->window_end_at->format('Y-m-d H:i:s'));
         $this->assertSame(7, $record->window_days);
         $this->assertSame(2, $record->request_count);
-        $this->assertEquals(10.0, $record->local_cost);
+        // 原始 quota 合计 5,000,000（基础 $10.00）按 ×3 折算为 $30.00，全局 Quota::toAmount 不受影响
+        $this->assertEquals(10.0, Quota::toAmount(5000000));
+        $this->assertEquals(3.0, $record->local_multiplier);
+        $this->assertEquals(30.0, $record->local_cost);
+        $this->assertEquals(7.5, $record->upstream_raw_cost);
+        $this->assertEquals(1.0, $record->upstream_multiplier);
         $this->assertEquals(7.5, $record->upstream_cost);
         $this->assertSame(1000000, $record->total_tokens);
 
         $metrics = $record->metrics();
-        $this->assertEquals(2.5, $metrics['profit']);
-        $this->assertEquals(25.0, $metrics['profit_rate']);
-        $this->assertEquals(75.0, $metrics['cost_ratio']);
-        $this->assertEquals(10.0, $metrics['local_unit_cost']);
+        $this->assertEquals(22.5, $metrics['profit']);
+        $this->assertEquals(75.0, $metrics['profit_rate']);
+        $this->assertEquals(25.0, $metrics['cost_ratio']);
+        $this->assertEquals(30.0, $metrics['local_unit_cost']);
         $this->assertEquals(7.5, $metrics['upstream_unit_cost']);
     }
 
@@ -217,16 +231,16 @@ class ChannelCostsTest extends TestCase
         $this->assertSame('2026-11-30 12:00:00', $record->window_start_at->format('Y-m-d H:i:s'));
         $this->assertSame('2026-12-07 12:00:00', $record->window_end_at->format('Y-m-d H:i:s'));
         $this->assertSame(2, $record->request_count);
-        $this->assertEquals(20.0, $record->local_cost);
+        $this->assertEquals(60.0, $record->local_cost);
         $this->assertSame(2000000, $record->total_tokens);
         $this->assertSame(800000, $record->cache_tokens);
         $this->assertSame(1600000, $record->total_input_tokens);
 
         $metrics = $record->metrics();
-        $this->assertEquals(8.0, $metrics['profit']);
-        $this->assertEquals(40.0, $metrics['profit_rate']);
-        $this->assertEquals(60.0, $metrics['cost_ratio']);
-        $this->assertEquals(10.0, $metrics['local_unit_cost']);
+        $this->assertEquals(48.0, $metrics['profit']);
+        $this->assertEquals(80.0, $metrics['profit_rate']);
+        $this->assertEquals(20.0, $metrics['cost_ratio']);
+        $this->assertEquals(30.0, $metrics['local_unit_cost']);
         $this->assertEquals(6.0, $metrics['upstream_unit_cost']);
         $this->assertEquals(50.0, $metrics['cache_hit_rate']);
     }
@@ -325,11 +339,15 @@ class ChannelCostsTest extends TestCase
 
         $response->assertOk()
             ->assertJsonPath('channel_models.0.model_name', 'model-big')
+            ->assertJsonPath('channel_models.0.local_cost', 30)
             ->assertJsonPath('channel_models.1.model_name', 'model-small')
-            ->assertJsonPath('usage.local_cost', 10)
+            ->assertJsonPath('channel_models.1.local_cost', 6)
+            ->assertJsonPath('local_multiplier', 3)
+            ->assertJsonPath('channel_multiplier', 1)
+            ->assertJsonPath('usage.local_cost', 30)
             ->assertJsonPath('usage.total_tokens', 1000000)
-            ->assertJsonPath('metrics.profit', 4)
-            ->assertJsonPath('metrics.profit_rate', 40)
+            ->assertJsonPath('metrics.profit', 24)
+            ->assertJsonPath('metrics.profit_rate', 80)
             ->assertJsonPath('metrics.upstream_unit_cost', 6);
         $this->assertStringContainsString('no-store', (string) $response->headers->get('Cache-Control'));
 
@@ -353,18 +371,18 @@ class ChannelCostsTest extends TestCase
             ])->assertRedirect('/admin/channel-costs');
 
         $record = ChannelCostRecord::firstOrFail();
-        $this->assertEquals(5.0, $record->local_cost);
+        $this->assertEquals(15.0, $record->local_cost);
 
         // 补入日志后重算
-        $this->insertLog('2026-12-06 10:00:00', 4, 'model-z', 2500000, 400000, 100000); // +$5 => $10
+        $this->insertLog('2026-12-06 10:00:00', 4, 'model-z', 2500000, 400000, 100000); // 基础 +$5 => ×3 共 $30
         $this->withSession(['admin_authenticated' => true])
             ->post("/admin/channel-costs/{$record->id}/recalculate")
             ->assertRedirect('/admin/channel-costs');
 
         $record->refresh();
-        $this->assertEquals(10.0, $record->local_cost);
+        $this->assertEquals(30.0, $record->local_cost);
         $this->assertSame(2, $record->request_count);
-        $this->assertEquals(20.0, $record->metrics()['profit_rate']);
+        $this->assertEquals(73.33, $record->metrics()['profit_rate']);
 
         // 删除
         $this->withSession(['admin_authenticated' => true])
@@ -450,9 +468,11 @@ class ChannelCostsTest extends TestCase
         $this->assertSame('pik-default', $payload['parsed']['api_keys'][0]['name']);
         $this->assertEquals(8.0, $payload['parsed']['api_keys'][0]['billed_cost']);
 
-        $this->assertEquals(10.0, $payload['local_usage_by_model']['claude-opus-5-5']['local_cost']);
+        $this->assertEquals(30.0, $payload['local_usage_by_model']['claude-opus-5-5']['local_cost']);
         $this->assertSame(1000000, $payload['local_usage_by_model']['claude-opus-5-5']['total_tokens']);
-        $this->assertEquals(5.0, $payload['local_usage_by_model']['gemini-4-neon']['local_cost']);
+        $this->assertEquals(15.0, $payload['local_usage_by_model']['gemini-4-neon']['local_cost']);
+        $this->assertEquals(3.0, $payload['local_multiplier']);
+        $this->assertEquals(1.0, $payload['channel_multiplier']);
     }
 
     public function test_csv_preview_rejects_invalid_headers_and_non_csv_files(): void
@@ -505,7 +525,7 @@ class ChannelCostsTest extends TestCase
 
         $response->assertOk();
         $data = $response->json();
-        $this->assertEquals(8.0, $data['local_usage_by_model']['claude-sonnet-5-5']['local_cost']);
+        $this->assertEquals(24.0, $data['local_usage_by_model']['claude-sonnet-5-5']['local_cost']);
         $this->assertEquals(0.0, $data['local_usage_by_model']['unmatched-model']['local_cost']);
         $this->assertArrayHasKey('claude-sonnet-5-5', $data['existing_models']);
         $this->assertArrayNotHasKey('unmatched-model', $data['existing_models']);
@@ -561,9 +581,10 @@ class ChannelCostsTest extends TestCase
         $this->assertEquals(12.0, $opus->upstream_cost);
         $this->assertSame(200, $opus->upstream_request_count);
         $this->assertSame(750000, $opus->upstream_tokens);
-        $this->assertEquals(20.0, $opus->local_cost);
+        $this->assertEquals(60.0, $opus->local_cost);
+        $this->assertEquals(3.0, $opus->local_multiplier);
         $this->assertSame(1000000, $opus->total_tokens);
-        $this->assertEquals(40.0, $opus->metrics()['profit_rate']);
+        $this->assertEquals(80.0, $opus->metrics()['profit_rate']);
 
         // 2. duplicate_mode = skip：同窗口已有记录保持原值不变
         $this->withSession(['admin_authenticated' => true])
@@ -619,6 +640,175 @@ class ChannelCostsTest extends TestCase
             ->assertSee('CSV')
             ->assertSee('Relay-Import')
             ->assertDontSee('sk-upstream-super-secret');
+    }
+
+    public function test_channel_multipliers_persist_independently_and_apply_to_manual_and_csv_flows(): void
+    {
+        DB::table('channels')->insert([
+            ['id' => 21, 'name' => 'Relay-Half'],
+            ['id' => 22, 'name' => 'Relay-Double'],
+        ]);
+        $this->insertLog('2026-12-06 10:00:00', 21, 'gpt-5', 5000000, 400000, 100000); // 基础 $10 => ×3 $30
+        $this->insertLog('2026-12-06 11:00:00', 22, 'gpt-5', 5000000, 400000, 100000); // 基础 $10 => ×3 $30
+
+        // 1. 单独保存渠道 21 的倍率为 0.5（JSON 接口）
+        $this->withSession(['admin_authenticated' => true])
+            ->postJson('/admin/channel-costs/channel-multiplier', [
+                'channel_id' => 21,
+                'upstream_multiplier' => 0.5,
+            ])
+            ->assertOk()
+            ->assertJsonPath('channel_id', 21)
+            ->assertJsonPath('upstream_multiplier', 0.5);
+
+        $this->assertEquals(0.5, ChannelCostMultiplier::where('channel_id', 21)->value('upstream_multiplier'));
+
+        // 2. 批量保存多个渠道不同倍率（渠道 21=0.6，渠道 22=1.5）
+        $this->withSession(['admin_authenticated' => true])
+            ->post('/admin/channel-costs/channel-multipliers', [
+                'multipliers' => [
+                    21 => '0.6',
+                    22 => '1.5',
+                ],
+            ])
+            ->assertRedirect('/admin/channel-costs')
+            ->assertSessionHasNoErrors();
+
+        $this->assertEquals(0.6, ChannelCostMultiplier::where('channel_id', 21)->value('upstream_multiplier'));
+        $this->assertEquals(1.5, ChannelCostMultiplier::where('channel_id', 22)->value('upstream_multiplier'));
+
+        // 3. 首页与预览接口自动带出各渠道持久化的倍率
+        $page = $this->withSession(['admin_authenticated' => true])->get('/admin/channel-costs');
+        $page->assertOk();
+        $multiplierMap = $page->viewData('channelMultiplierMap');
+        $this->assertEquals(0.6, $multiplierMap[21]);
+        $this->assertEquals(1.5, $multiplierMap[22]);
+
+        $this->withSession(['admin_authenticated' => true])
+            ->getJson('/admin/channel-costs/preview?channel_id=21&queried_at=2026-12-07T12:00&model_name=gpt-5&upstream_cost=20')
+            ->assertOk()
+            ->assertJsonPath('channel_multiplier', 0.6)
+            ->assertJsonPath('effective_upstream_cost', 12)
+            ->assertJsonPath('usage.local_cost', 30)
+            ->assertJsonPath('metrics.profit', 18)
+            ->assertJsonPath('metrics.profit_rate', 60);
+
+        // 4. 手工录入不传 upstream_multiplier 时自动沿用数据库保存的 0.6
+        $this->withSession(['admin_authenticated' => true])
+            ->post('/admin/channel-costs', [
+                'channel_id' => 21,
+                'queried_at' => '2026-12-07T12:00',
+                'model_name' => 'gpt-5',
+                'upstream_cost' => '20.00',
+            ])
+            ->assertRedirect('/admin/channel-costs')
+            ->assertSessionHasNoErrors();
+
+        $rec21 = ChannelCostRecord::where('channel_id', 21)->firstOrFail();
+        $this->assertEquals(20.0, $rec21->upstream_raw_cost);
+        $this->assertEquals(0.6, $rec21->upstream_multiplier);
+        $this->assertEquals(12.0, $rec21->upstream_cost);
+        $this->assertEquals(30.0, $rec21->local_cost);
+
+        // 5. 手工录入传入新倍率 1.25 时覆盖并持久化渠道 22 的倍率
+        $this->withSession(['admin_authenticated' => true])
+            ->post('/admin/channel-costs', [
+                'channel_id' => 22,
+                'queried_at' => '2026-12-07T12:00',
+                'model_name' => 'gpt-5',
+                'upstream_cost' => '10.00',
+                'upstream_multiplier' => '1.25',
+            ])
+            ->assertRedirect('/admin/channel-costs')
+            ->assertSessionHasNoErrors();
+
+        $rec22 = ChannelCostRecord::where('channel_id', 22)->firstOrFail();
+        $this->assertEquals(10.0, $rec22->upstream_raw_cost);
+        $this->assertEquals(1.25, $rec22->upstream_multiplier);
+        $this->assertEquals(12.5, $rec22->upstream_cost);
+        $this->assertEquals(1.25, ChannelCostMultiplier::where('channel_id', 22)->value('upstream_multiplier'));
+
+        // 6. CSV 批量导入使用 upstream_raw_cost + upstream_multiplier，由服务端折算并持久化倍率（不重复相乘）
+        $this->withSession(['admin_authenticated' => true])
+            ->post('/admin/channel-costs/import', [
+                'channel_id' => 21,
+                'window_start_at' => '2026-12-01T00:00',
+                'window_end_at' => '2026-12-07T12:00',
+                'upstream_multiplier' => '0.4',
+                'duplicate_mode' => 'create',
+                'items' => [
+                    [
+                        'model_name' => 'gpt-5',
+                        'upstream_raw_cost' => '15.0000',
+                    ],
+                    [
+                        'model_name' => 'gpt-5',
+                        'upstream_raw_cost' => '5.0000',
+                    ],
+                ],
+            ])
+            ->assertRedirect('/admin/channel-costs')
+            ->assertSessionHasNoErrors();
+
+        $csvRec = ChannelCostRecord::where('channel_id', 21)
+            ->where('source', ChannelCostRecord::SOURCE_CSV)
+            ->firstOrFail();
+        $this->assertEquals(20.0, $csvRec->upstream_raw_cost);
+        $this->assertEquals(0.4, $csvRec->upstream_multiplier);
+        $this->assertEquals(8.0, $csvRec->upstream_cost);
+        $this->assertEquals(30.0, $csvRec->local_cost);
+        $this->assertEquals(0.4, ChannelCostMultiplier::where('channel_id', 21)->value('upstream_multiplier'));
+    }
+
+    public function test_recalculate_upgrades_legacy_local_multiplier_and_reapplies_channel_multiplier_idempotently(): void
+    {
+        DB::table('channels')->insert(['id' => 25, 'name' => 'Relay-Legacy']);
+        $this->insertLog('2026-12-05 10:00:00', 25, 'claude-sonnet', 5000000, 400000, 100000); // 基础 $10 => ×3 $30
+
+        // 模拟升级前按 ×1 录入且无 upstream_raw_cost 的旧记录
+        $legacy = ChannelCostRecord::create([
+            'channel_id' => 25,
+            'channel_name' => 'Relay-Legacy',
+            'model_name' => 'claude-sonnet',
+            'queried_at' => Carbon::parse('2026-12-07 12:00:00', 'Asia/Shanghai'),
+            'window_days' => 7,
+            'window_start_at' => Carbon::parse('2026-11-30 12:00:00', 'Asia/Shanghai'),
+            'window_end_at' => Carbon::parse('2026-12-07 12:00:00', 'Asia/Shanghai'),
+            'upstream_cost' => 20.0,
+            'local_quota' => 5000000,
+            'local_multiplier' => 1.0,
+            'local_cost' => 10.0,
+            'request_count' => 1,
+            'total_tokens' => 500000,
+        ]);
+
+        // 配置渠道 25 的倍率为 0.75
+        ChannelCostMultiplier::create([
+            'channel_id' => 25,
+            'upstream_multiplier' => 0.75,
+        ]);
+
+        // 第一次重算：我方升级为 ×3 ($30)，上游基于原值 20 × 0.75 = $15，并记录 upstream_raw_cost = 20
+        $this->withSession(['admin_authenticated' => true])
+            ->post("/admin/channel-costs/{$legacy->id}/recalculate")
+            ->assertRedirect('/admin/channel-costs');
+
+        $legacy->refresh();
+        $this->assertEquals(3.0, $legacy->local_multiplier);
+        $this->assertEquals(30.0, $legacy->local_cost);
+        $this->assertEquals(20.0, $legacy->upstream_raw_cost);
+        $this->assertEquals(0.75, $legacy->upstream_multiplier);
+        $this->assertEquals(15.0, $legacy->upstream_cost);
+
+        // 第二次重算：幂等，不会再次乘以 0.75 变成 11.25
+        $this->withSession(['admin_authenticated' => true])
+            ->post("/admin/channel-costs/{$legacy->id}/recalculate")
+            ->assertRedirect('/admin/channel-costs');
+
+        $legacy->refresh();
+        $this->assertEquals(20.0, $legacy->upstream_raw_cost);
+        $this->assertEquals(15.0, $legacy->upstream_cost);
+        $this->assertEquals(30.0, $legacy->local_cost);
     }
 
     private function insertLog(

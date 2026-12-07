@@ -2,6 +2,7 @@
 
 namespace App\Models;
 
+use App\Support\Quota;
 use Illuminate\Database\Eloquent\Model;
 
 /**
@@ -11,6 +12,7 @@ use Illuminate\Database\Eloquent\Model;
 class ChannelCostRecord extends Model
 {
     public const DEFAULT_WINDOW_DAYS = 7;
+    public const LOCAL_COST_MULTIPLIER = 3.0;
     public const SOURCE_MANUAL = 'manual';
     public const SOURCE_CSV = 'csv';
 
@@ -26,11 +28,14 @@ class ChannelCostRecord extends Model
         'window_days',
         'window_start_at',
         'window_end_at',
+        'upstream_raw_cost',
+        'upstream_multiplier',
         'upstream_cost',
         'source',
         'upstream_request_count',
         'upstream_tokens',
         'local_quota',
+        'local_multiplier',
         'local_cost',
         'request_count',
         'total_tokens',
@@ -45,16 +50,36 @@ class ChannelCostRecord extends Model
         'window_days' => 'integer',
         'window_start_at' => 'datetime',
         'window_end_at' => 'datetime',
+        'upstream_raw_cost' => 'float',
+        'upstream_multiplier' => 'float',
         'upstream_cost' => 'float',
         'upstream_request_count' => 'integer',
         'upstream_tokens' => 'integer',
         'local_quota' => 'integer',
+        'local_multiplier' => 'float',
         'local_cost' => 'float',
         'request_count' => 'integer',
         'total_tokens' => 'integer',
         'cache_tokens' => 'integer',
         'total_input_tokens' => 'integer',
     ];
+
+    /**
+     * 将我方 logs.quota 按渠道成本对比专用倍率（默认 ×3）折算为金额。
+     * 不修改全局 Quota::toAmount()，以免影响仪表盘、用户页与额度预警口径。
+     */
+    public static function localAmountFromQuota(int $quota, float $multiplier = self::LOCAL_COST_MULTIPLIER): float
+    {
+        return round(($quota / Quota::PER_DOLLAR) * $multiplier, 4);
+    }
+
+    /**
+     * 按上游渠道倍率折算上游实际花费金额。
+     */
+    public static function applyUpstreamMultiplier(float $rawCost, float $multiplier): float
+    {
+        return round($rawCost * $multiplier, 4);
+    }
 
     /**
      * 计算单条记录或汇总数据的比对派生指标。

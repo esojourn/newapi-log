@@ -67,7 +67,10 @@
                 <div class="text-xs text-gray-400 mt-1">累计录入 {{ number_format($summary['record_count']) }} 条台账</div>
             </div>
             <div class="bg-white rounded-lg shadow p-5">
-                <div class="text-sm text-gray-500">最新 7 天我方消耗</div>
+                <div class="text-sm text-gray-500">
+                    最新 7 天我方消耗
+                    <span class="ml-1 px-1.5 py-0.5 text-xs rounded bg-blue-50 text-blue-700 font-medium">×{{ rtrim(rtrim(number_format($localCostMultiplier, 4, '.', ''), '0'), '.') }}</span>
+                </div>
                 <div class="text-2xl font-bold text-gray-800 mt-1">${{ number_format($summary['total_local_cost'], 4) }}</div>
                 <div class="text-xs text-gray-400 mt-1">
                     单位成本 {{ $summary['local_unit_cost'] === null ? '-' : '$' . number_format($summary['local_unit_cost'], 4) . '/1M' }}
@@ -99,13 +102,78 @@
             </div>
         </section>
 
+        {{-- 倍率配置栏：展示我方固定倍率并支持统一编辑保存各上游渠道倍率 --}}
+        @php
+            $localMultLabel = rtrim(rtrim(number_format($localCostMultiplier, 4, '.', ''), '0'), '.');
+            $customMultiplierCount = collect($channels)->filter(fn ($ch) => !empty($ch['has_saved_multiplier']))->count();
+        @endphp
+        <section class="bg-white rounded-lg shadow p-4 md:p-5" aria-labelledby="multipliers-heading">
+            <details @if ($errors->has('multipliers') || $errors->has('multipliers.*')) open @endif>
+                <summary class="cursor-pointer list-none flex flex-wrap items-center justify-between gap-3">
+                    <div class="flex flex-wrap items-center gap-2.5 text-sm">
+                        <h2 id="multipliers-heading" class="font-semibold text-gray-800">倍率配置</h2>
+                        <span class="px-2 py-0.5 text-xs rounded bg-blue-50 text-blue-700 font-medium">
+                            我方消耗固定 ×{{ $localMultLabel }}
+                        </span>
+                        <span class="text-xs text-gray-500">
+                            各上游渠道倍率持久化保存于数据库（已设置 {{ $customMultiplierCount }} / {{ count($channels) }} 个渠道，默认 ×1）
+                        </span>
+                    </div>
+                    <span class="text-xs alz-link font-medium">展开 / 收起全部渠道倍率 ▾</span>
+                </summary>
+
+                @if (empty($channels))
+                    <div class="mt-4 text-xs text-gray-500">暂无可配置的渠道。</div>
+                @else
+                    <form method="POST" action="{{ route('admin.channel-costs.multipliers') }}" class="mt-4 pt-4 border-t alz-divider space-y-4">
+                        @csrf
+                        @if ($filters['channel_id'])
+                            <input type="hidden" name="filter_channel_id" value="{{ $filters['channel_id'] }}">
+                        @endif
+                        @if ($filters['model_name'])
+                            <input type="hidden" name="filter_model_name" value="{{ $filters['model_name'] }}">
+                        @endif
+                        <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-3">
+                            @foreach ($channels as $channel)
+                                @php
+                                    $chMultVal = rtrim(rtrim(number_format((float) $channel['upstream_multiplier'], 4, '.', ''), '0'), '.');
+                                @endphp
+                                <div class="flex items-center justify-between gap-2 p-2.5 rounded-md border border-gray-200 bg-gray-50">
+                                    <label for="cfg_mult_{{ $channel['id'] }}" class="text-xs text-gray-700 truncate" title="{{ $channel['name'] }} (#{{ $channel['id'] }})">
+                                        <span class="font-medium">{{ $channel['name'] }}</span>
+                                        <span class="text-gray-400">#{{ $channel['id'] }}</span>
+                                    </label>
+                                    <div class="flex items-center gap-1 shrink-0">
+                                        <span class="text-xs text-gray-400">×</span>
+                                        <input type="number"
+                                            id="cfg_mult_{{ $channel['id'] }}"
+                                            name="multipliers[{{ $channel['id'] }}]"
+                                            data-channel-multiplier-input="{{ $channel['id'] }}"
+                                            value="{{ old('multipliers.' . $channel['id'], $chMultVal) }}"
+                                            min="0" max="1000" step="0.0001" required
+                                            class="alz-input w-24 text-xs text-right py-1 px-2">
+                                    </div>
+                                </div>
+                            @endforeach
+                        </div>
+                        <div class="flex flex-wrap items-center justify-between gap-2">
+                            <p class="text-xs text-gray-500">
+                                上游实际花费 = 上游原始账单金额 × 对应渠道倍率。修改倍率后，对已有历史记录点「重算」可按最新倍率重新核算。
+                            </p>
+                            <button type="submit" class="alz-btn text-xs font-medium py-1.5 px-4">保存全部渠道倍率</button>
+                        </div>
+                    </form>
+                @endif
+            </details>
+        </section>
+
         {{-- 录入区域：支持手工单条录入与 CSV 账单批量导入 --}}
         <section class="bg-white rounded-lg shadow p-5 md:p-6" aria-labelledby="entry-heading">
             <div class="flex flex-wrap items-start justify-between gap-3 mb-4">
                 <div>
                     <h2 id="entry-heading" class="text-lg font-semibold text-gray-800">录入上游消费数据</h2>
                     <p id="entryModeSubtitle" class="text-xs text-gray-500 mt-1">
-                        手工录入单模型最近 {{ $windowDays }} 天上游消费，或上传上游导出的明细 CSV 自动按模型聚合批量比对。
+                        我方消耗自动按 ×{{ $localMultLabel }} 倍率折算；每个上游渠道支持独立倍率并持久化保存。
                     </p>
                 </div>
                 <div class="inline-flex rounded-md shadow-sm" role="tablist" aria-label="数据录入方式">
@@ -130,15 +198,19 @@
                     <input type="hidden" name="filter_model_name" value="{{ $filters['model_name'] }}">
                 @endif
 
-                <div class="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-4">
+                <div class="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-5 gap-4">
                     <div>
                         <label for="entry_channel_id" class="block text-sm font-medium text-gray-700 mb-1">上游渠道</label>
                         <select id="entry_channel_id" name="channel_id" required class="alz-input w-full text-sm">
                             <option value="">请选择渠道</option>
                             @foreach ($channels as $channel)
+                                @php
+                                    $optMult = rtrim(rtrim(number_format((float) $channel['upstream_multiplier'], 4, '.', ''), '0'), '.');
+                                @endphp
                                 <option value="{{ $channel['id'] }}"
+                                    data-multiplier="{{ $optMult }}"
                                     {{ (string) old('channel_id', $filters['channel_id'] ?? '') === (string) $channel['id'] ? 'selected' : '' }}>
-                                    {{ $channel['name'] }}（#{{ $channel['id'] }}{{ $channel['deleted'] ? ' · 已删除' : '' }}）
+                                    {{ $channel['name'] }}（#{{ $channel['id'] }}{{ (float) $channel['upstream_multiplier'] !== 1.0 ? ' · ×' . $optMult : '' }}{{ $channel['deleted'] ? ' · 已删除' : '' }}）
                                 </option>
                             @endforeach
                         </select>
@@ -173,12 +245,26 @@
                     </div>
 
                     <div>
-                        <label for="entry_upstream_cost" class="block text-sm font-medium text-gray-700 mb-1">上游近 {{ $windowDays }} 天消费 ($)</label>
+                        <label for="entry_upstream_cost" class="block text-sm font-medium text-gray-700 mb-1">上游原始消费 ($)</label>
                         <input type="number" id="entry_upstream_cost" name="upstream_cost" required
                             min="0" max="10000000" step="0.0001"
                             value="{{ old('upstream_cost') }}"
                             placeholder="例如 28.5000"
                             class="alz-input w-full text-sm">
+                        <p id="manualEffectiveHint" class="text-xs text-gray-400 mt-1">折算后上游花费：-</p>
+                    </div>
+
+                    <div>
+                        <div class="flex items-center justify-between mb-1">
+                            <label for="entry_upstream_multiplier" class="block text-sm font-medium text-gray-700">上游渠道倍率</label>
+                            <button type="button" id="saveManualMultiplierBtn" class="text-xs alz-link hover:underline">仅保存倍率</button>
+                        </div>
+                        <input type="number" id="entry_upstream_multiplier" name="upstream_multiplier"
+                            min="0" max="1000" step="0.0001"
+                            value="{{ old('upstream_multiplier', $filters['channel_id'] ? rtrim(rtrim(number_format((float) ($channelMultiplierMap[$filters['channel_id']] ?? 1.0), 4, '.', ''), '0'), '.') : '1') }}"
+                            placeholder="例如 0.5 或 1"
+                            class="alz-input w-full text-sm">
+                        <p id="manualMultiplierHint" class="text-xs text-gray-400 mt-1">自动读取/保存该渠道倍率</p>
                     </div>
                 </div>
 
@@ -196,7 +282,7 @@
                     </div>
                     <div class="grid grid-cols-2 md:grid-cols-3 lg:grid-cols-6 gap-3 text-xs">
                         <div>
-                            <div class="text-gray-500">我方近 {{ $windowDays }} 天消耗</div>
+                            <div class="text-gray-500">我方近 {{ $windowDays }} 天消耗 (×{{ $localMultLabel }})</div>
                             <div id="pvLocalCost" class="text-sm font-semibold text-gray-800 mt-0.5">-</div>
                         </div>
                         <div>
@@ -245,9 +331,13 @@
                         <select id="csv_channel_id" class="alz-input w-full text-sm">
                             <option value="">请选择渠道</option>
                             @foreach ($channels as $channel)
+                                @php
+                                    $csvOptMult = rtrim(rtrim(number_format((float) $channel['upstream_multiplier'], 4, '.', ''), '0'), '.');
+                                @endphp
                                 <option value="{{ $channel['id'] }}"
+                                    data-multiplier="{{ $csvOptMult }}"
                                     {{ (string) old('channel_id', $filters['channel_id'] ?? '') === (string) $channel['id'] ? 'selected' : '' }}>
-                                    {{ $channel['name'] }}（#{{ $channel['id'] }}{{ $channel['deleted'] ? ' · 已删除' : '' }}）
+                                    {{ $channel['name'] }}（#{{ $channel['id'] }}{{ (float) $channel['upstream_multiplier'] !== 1.0 ? ' · ×' . $csvOptMult : '' }}{{ $channel['deleted'] ? ' · 已删除' : '' }}）
                                 </option>
                             @endforeach
                         </select>
@@ -319,9 +409,15 @@
                             </select>
                         </div>
                         <div>
-                            <label for="csv_cost_multiplier" class="block text-xs font-medium text-gray-700 mb-1">折算系数（如充值折扣）</label>
-                            <input type="number" id="csv_cost_multiplier" value="1" min="0" max="100" step="0.0001"
+                            <div class="flex items-center justify-between mb-1">
+                                <label for="csv_cost_multiplier" class="block text-xs font-medium text-gray-700">上游渠道倍率</label>
+                                <button type="button" id="saveCsvMultiplierBtn" class="text-xs alz-link hover:underline">仅保存</button>
+                            </div>
+                            <input type="number" id="csv_cost_multiplier" name="upstream_multiplier"
+                                value="{{ $filters['channel_id'] ? rtrim(rtrim(number_format((float) ($channelMultiplierMap[$filters['channel_id']] ?? 1.0), 4, '.', ''), '0'), '.') : '1' }}"
+                                min="0" max="1000" step="0.0001"
                                 class="alz-input w-full text-xs">
+                            <p id="csvMultiplierHint" class="text-xs text-gray-400 mt-0.5">导入时自动保存到该渠道</p>
                         </div>
                         <div>
                             <label for="csv_duplicate_mode" class="block text-xs font-medium text-gray-700 mb-1">重复窗口处理</label>
@@ -436,7 +532,7 @@
                                 <th class="text-left px-4 py-3 font-medium">模型</th>
                                 <th class="text-left px-4 py-3 font-medium">上游渠道</th>
                                 <th class="text-left px-4 py-3 font-medium">最近查询时间</th>
-                                <th class="text-right px-4 py-3 font-medium">我方消耗</th>
+                                <th class="text-right px-4 py-3 font-medium">我方消耗 (×{{ $localMultLabel }})</th>
                                 <th class="text-right px-4 py-3 font-medium">上游实际</th>
                                 <th class="text-right px-4 py-3 font-medium">毛利</th>
                                 <th class="text-right px-4 py-3 font-medium">利润比例</th>
@@ -449,7 +545,12 @@
                         </thead>
                         <tbody class="divide-y alz-divider">
                             @foreach ($comparisonRows as $row)
-                                @php $m = $row['metrics']; @endphp
+                                @php
+                                    $m = $row['metrics'];
+                                    $rowLocalMult = (float) ($row['local_multiplier'] ?? 1.0);
+                                    $rowUpMult = (float) ($row['upstream_multiplier'] ?? 1.0);
+                                    $rowUpMultStr = rtrim(rtrim(number_format($rowUpMult, 4, '.', ''), '0'), '.');
+                                @endphp
                                 <tr class="alz-tr">
                                     <td class="px-4 py-3 font-medium">
                                         <a href="{{ route('admin.channel-costs', ['model_name' => $row['model_name']]) }}"
@@ -466,8 +567,18 @@
                                         <div>{{ $row['queried_at']->format('Y-m-d H:i') }}</div>
                                         <div class="text-gray-400">{{ $row['window_start_at']->format('m-d') }} ~ {{ $row['window_end_at']->format('m-d') }}</div>
                                     </td>
-                                    <td class="px-4 py-3 text-right whitespace-nowrap">${{ number_format($row['local_cost'], 4) }}</td>
-                                    <td class="px-4 py-3 text-right font-semibold whitespace-nowrap">${{ number_format($row['upstream_cost'], 4) }}</td>
+                                    <td class="px-4 py-3 text-right whitespace-nowrap">
+                                        <div>${{ number_format($row['local_cost'], 4) }}</div>
+                                        @if ($rowLocalMult !== (float) $localCostMultiplier)
+                                            <div class="text-xs text-yellow-600">旧口径 ×{{ rtrim(rtrim(number_format($rowLocalMult, 4, '.', ''), '0'), '.') }}</div>
+                                        @endif
+                                    </td>
+                                    <td class="px-4 py-3 text-right whitespace-nowrap">
+                                        <div class="font-semibold">${{ number_format($row['upstream_cost'], 4) }}</div>
+                                        @if ($row['upstream_raw_cost'] !== null && $rowUpMult !== 1.0)
+                                            <div class="text-xs text-gray-400">原 ${{ number_format($row['upstream_raw_cost'], 4) }} ×{{ $rowUpMultStr }}</div>
+                                        @endif
+                                    </td>
                                     <td class="px-4 py-3 text-right whitespace-nowrap {{ $m['profit'] < 0 ? 'text-red-600 font-semibold' : 'text-green-700' }}">
                                         {{ $m['profit'] < 0 ? '-$' . number_format(abs($m['profit']), 4) : '$' . number_format($m['profit'], 4) }}
                                     </td>
@@ -567,7 +678,7 @@
                                 <th class="text-left px-4 py-3 font-medium">查询时间点 / 窗口</th>
                                 <th class="text-left px-4 py-3 font-medium">上游渠道</th>
                                 <th class="text-left px-4 py-3 font-medium">模型</th>
-                                <th class="text-right px-4 py-3 font-medium">我方消耗</th>
+                                <th class="text-right px-4 py-3 font-medium">我方消耗 (×{{ $localMultLabel }})</th>
                                 <th class="text-right px-4 py-3 font-medium">上游实际</th>
                                 <th class="text-right px-4 py-3 font-medium">毛利 / 利润率</th>
                                 <th class="text-right px-4 py-3 font-medium">单位成本 (我方 / 上游)</th>
@@ -577,7 +688,12 @@
                         </thead>
                         <tbody class="divide-y alz-divider">
                             @foreach ($records as $record)
-                                @php $m = $record->metrics(); @endphp
+                                @php
+                                    $m = $record->metrics();
+                                    $recLocalMult = (float) ($record->local_multiplier ?: 1.0);
+                                    $recUpMult = (float) ($record->upstream_multiplier ?? 1.0);
+                                    $recUpMultStr = rtrim(rtrim(number_format($recUpMult, 4, '.', ''), '0'), '.');
+                                @endphp
                                 <tr class="alz-tr">
                                     <td class="px-4 py-3 text-xs whitespace-nowrap">
                                         <div class="font-medium text-gray-800 flex items-center gap-1.5">
@@ -598,13 +714,23 @@
                                     <td class="px-4 py-3 font-medium text-gray-800">{{ $record->model_name }}</td>
                                     <td class="px-4 py-3 text-right whitespace-nowrap">
                                         <div>${{ number_format($record->local_cost, 4) }}</div>
-                                        <div class="text-xs text-gray-400">{{ number_format($record->request_count) }}次</div>
+                                        <div class="text-xs text-gray-400">
+                                            {{ number_format($record->request_count) }}次
+                                            @if ($recLocalMult !== (float) $localCostMultiplier)
+                                                <span class="text-yellow-600">· 旧×{{ rtrim(rtrim(number_format($recLocalMult, 4, '.', ''), '0'), '.') }}</span>
+                                            @endif
+                                        </div>
                                     </td>
                                     <td class="px-4 py-3 text-right whitespace-nowrap">
                                         <div class="font-semibold">${{ number_format($record->upstream_cost, 4) }}</div>
-                                        @if ($record->upstream_request_count !== null)
-                                            <div class="text-xs text-gray-400">{{ number_format($record->upstream_request_count) }}次</div>
-                                        @endif
+                                        <div class="text-xs text-gray-400">
+                                            @if ($record->upstream_raw_cost !== null && $recUpMult !== 1.0)
+                                                原 ${{ number_format($record->upstream_raw_cost, 4) }} ×{{ $recUpMultStr }}
+                                            @endif
+                                            @if ($record->upstream_request_count !== null)
+                                                {{ ($record->upstream_raw_cost !== null && $recUpMult !== 1.0) ? ' · ' : '' }}{{ number_format($record->upstream_request_count) }}次
+                                            @endif
+                                        </div>
                                     </td>
                                     <td class="px-4 py-3 text-right whitespace-nowrap">
                                         <div class="{{ $m['profit'] < 0 ? 'text-red-600 font-semibold' : 'text-green-700' }}">
@@ -675,9 +801,119 @@
             const previewUrl = @json(route('admin.channel-costs.preview'));
             const csvPreviewUrl = @json(route('admin.channel-costs.csv-preview'));
             const batchPreviewUrl = @json(route('admin.channel-costs.batch-preview'));
+            const saveMultiplierUrl = @json(route('admin.channel-costs.multiplier'));
             const csrfToken = document.querySelector('meta[name="csrf-token"]')?.getAttribute('content') || '';
             const baseCandidateModels = @json($candidateModels);
             const windowDays = @json($windowDays);
+            const channelMultiplierMap = Object.assign({}, @json($channelMultiplierMap));
+
+            function formatMultiplier(v) {
+                const n = Number(v);
+                if (!Number.isFinite(n) || n < 0) {
+                    return '1';
+                }
+                return String(Number(n.toFixed(4)));
+            }
+
+            function getSavedChannelMultiplier(channelId) {
+                if (!channelId) {
+                    return 1;
+                }
+                const key = String(channelId);
+                if (Object.prototype.hasOwnProperty.call(channelMultiplierMap, key)) {
+                    const n = Number(channelMultiplierMap[key]);
+                    return Number.isFinite(n) && n >= 0 ? n : 1;
+                }
+                return 1;
+            }
+
+            function syncChannelMultiplierUI(channelId, multiplier, skipEl) {
+                const key = String(channelId);
+                const normalized = Number(Number(multiplier).toFixed(4));
+                channelMultiplierMap[key] = normalized;
+                const formatted = formatMultiplier(normalized);
+
+                const cfgInput = document.querySelector(`[data-channel-multiplier-input="${key}"]`);
+                if (cfgInput && cfgInput !== skipEl) {
+                    cfgInput.value = formatted;
+                }
+                if (channelEl && channelEl.value === key && manualMultiplierEl && manualMultiplierEl !== skipEl) {
+                    manualMultiplierEl.value = formatted;
+                }
+                if (typeof csvChannelEl !== 'undefined' && csvChannelEl && csvChannelEl.value === key && typeof csvMultiplierEl !== 'undefined' && csvMultiplierEl && csvMultiplierEl !== skipEl) {
+                    csvMultiplierEl.value = formatted;
+                }
+                [channelEl, typeof csvChannelEl !== 'undefined' ? csvChannelEl : null].forEach(sel => {
+                    if (!sel) {
+                        return;
+                    }
+                    const opt = sel.querySelector(`option[value="${key}"]`);
+                    if (opt) {
+                        opt.dataset.multiplier = formatted;
+                    }
+                });
+            }
+
+            async function persistChannelMultiplier(channelId, multiplier, hintEl, btnEl) {
+                if (!channelId) {
+                    if (hintEl) {
+                        hintEl.textContent = '请先选择上游渠道';
+                        hintEl.className = 'text-xs text-red-600 mt-1';
+                    }
+                    return;
+                }
+                const num = Number(multiplier);
+                if (!Number.isFinite(num) || num < 0 || num > 1000) {
+                    if (hintEl) {
+                        hintEl.textContent = '倍率须在 0 ~ 1000 之间';
+                        hintEl.className = 'text-xs text-red-600 mt-1';
+                    }
+                    return;
+                }
+                const oldText = btnEl ? btnEl.textContent : '';
+                if (btnEl) {
+                    btnEl.disabled = true;
+                    btnEl.textContent = '保存中...';
+                }
+                try {
+                    const resp = await fetch(saveMultiplierUrl, {
+                        method: 'POST',
+                        headers: {
+                            'Content-Type': 'application/json',
+                            'Accept': 'application/json',
+                            'X-CSRF-TOKEN': csrfToken,
+                        },
+                        body: JSON.stringify({
+                            channel_id: Number(channelId),
+                            upstream_multiplier: num,
+                        }),
+                    });
+                    const payload = await resp.json();
+                    if (!resp.ok) {
+                        const firstErr = payload.errors ? Object.values(payload.errors).flat()[0] : null;
+                        if (hintEl) {
+                            hintEl.textContent = firstErr || payload.message || '保存失败';
+                            hintEl.className = 'text-xs text-red-600 mt-1';
+                        }
+                        return;
+                    }
+                    syncChannelMultiplierUI(channelId, payload.upstream_multiplier);
+                    if (hintEl) {
+                        hintEl.textContent = `已保存到数据库（×${formatMultiplier(payload.upstream_multiplier)}）`;
+                        hintEl.className = 'text-xs text-green-700 mt-1';
+                    }
+                } catch (err) {
+                    if (hintEl) {
+                        hintEl.textContent = '保存请求失败，请重试';
+                        hintEl.className = 'text-xs text-red-600 mt-1';
+                    }
+                } finally {
+                    if (btnEl) {
+                        btnEl.disabled = false;
+                        btnEl.textContent = oldText;
+                    }
+                }
+            }
 
             const tabManualBtn = document.getElementById('tabManualBtn');
             const tabCsvBtn = document.getElementById('tabCsvBtn');
@@ -711,6 +947,10 @@
             const queriedAtEl = document.getElementById('entry_queried_at');
             const modelEl = document.getElementById('entry_model_name');
             const upstreamEl = document.getElementById('entry_upstream_cost');
+            const manualMultiplierEl = document.getElementById('entry_upstream_multiplier');
+            const manualEffectiveHintEl = document.getElementById('manualEffectiveHint');
+            const manualMultiplierHintEl = document.getElementById('manualMultiplierHint');
+            const saveManualMultiplierBtn = document.getElementById('saveManualMultiplierBtn');
             const windowHintEl = document.getElementById('windowHint');
             const channelModelsWrap = document.getElementById('channelModelsWrap');
             const channelModelsList = document.getElementById('channelModelsList');
@@ -744,7 +984,31 @@
                 return v < 0 ? `-$${formatAmount(Math.abs(v))}` : `$${formatAmount(v)}`;
             }
 
+            function getManualMultiplier() {
+                const rawStr = manualMultiplierEl ? manualMultiplierEl.value.trim() : '';
+                if (rawStr === '') {
+                    return getSavedChannelMultiplier(channelEl.value);
+                }
+                const raw = Number(rawStr);
+                if (!Number.isFinite(raw) || raw < 0) {
+                    return 1;
+                }
+                return raw;
+            }
+
+            function updateManualEffectiveHint() {
+                const rawStr = upstreamEl.value.trim();
+                const mult = getManualMultiplier();
+                if (rawStr === '' || Number.isNaN(Number(rawStr)) || Number(rawStr) < 0) {
+                    manualEffectiveHintEl.textContent = `折算后上游花费：-（当前倍率 ×${formatMultiplier(mult)}）`;
+                    return;
+                }
+                const effective = Number(rawStr) * mult;
+                manualEffectiveHintEl.textContent = `折算后上游花费：$${formatAmount(effective)}（×${formatMultiplier(mult)}）`;
+            }
+
             function renderDerivedMetrics() {
+                updateManualEffectiveHint();
                 if (!latestUsage) {
                     return;
                 }
@@ -762,7 +1026,7 @@
                     return;
                 }
 
-                const upstreamCost = Number(rawUpstream);
+                const upstreamCost = Number(rawUpstream) * getManualMultiplier();
                 const profit = localCost - upstreamCost;
                 const profitRate = localCost > 0 ? (profit / localCost) * 100 : null;
                 const costRatio = localCost > 0 ? (upstreamCost / localCost) * 100 : null;
@@ -908,12 +1172,23 @@
                 fetchPreview();
             });
 
+            function applyManualChannelMultiplier(channelId) {
+                const saved = getSavedChannelMultiplier(channelId);
+                manualMultiplierEl.value = formatMultiplier(saved);
+                manualMultiplierHintEl.textContent = channelId
+                    ? `当前渠道已保存倍率：×${formatMultiplier(saved)}`
+                    : '自动读取/保存该渠道倍率';
+                manualMultiplierHintEl.className = 'text-xs text-gray-400 mt-1';
+                renderDerivedMetrics();
+            }
+
             document.querySelectorAll('.quick-fill-btn').forEach(btn => {
                 btn.addEventListener('click', () => {
                     switchEntryTab('manual');
                     channelEl.value = btn.dataset.channelId || '';
                     modelEl.value = btn.dataset.modelName || '';
                     upstreamEl.value = '';
+                    applyManualChannelMultiplier(channelEl.value);
                     updateLocalWindowHint();
                     fetchPreview();
                     document.getElementById('entry-heading').scrollIntoView({ behavior: 'smooth', block: 'start' });
@@ -921,7 +1196,10 @@
                 });
             });
 
-            channelEl.addEventListener('change', fetchPreview);
+            channelEl.addEventListener('change', () => {
+                applyManualChannelMultiplier(channelEl.value);
+                fetchPreview();
+            });
             queriedAtEl.addEventListener('change', () => {
                 updateLocalWindowHint();
                 fetchPreview();
@@ -929,8 +1207,22 @@
             modelEl.addEventListener('input', schedulePreview);
             modelEl.addEventListener('change', fetchPreview);
             upstreamEl.addEventListener('input', renderDerivedMetrics);
+            manualMultiplierEl.addEventListener('input', () => {
+                manualMultiplierHintEl.textContent = '提交录入或点「仅保存倍率」将持久化该倍率';
+                manualMultiplierHintEl.className = 'text-xs text-gray-500 mt-1';
+                renderDerivedMetrics();
+            });
+            saveManualMultiplierBtn.addEventListener('click', () => {
+                persistChannelMultiplier(
+                    channelEl.value,
+                    manualMultiplierEl.value,
+                    manualMultiplierHintEl,
+                    saveManualMultiplierBtn
+                );
+            });
 
             updateLocalWindowHint();
+            updateManualEffectiveHint();
             if (channelEl.value && queriedAtEl.value) {
                 fetchPreview();
             }
@@ -952,6 +1244,8 @@
             const csvWindowEndEl = document.getElementById('csv_window_end');
             const csvCostColEl = document.getElementById('csv_cost_column');
             const csvMultiplierEl = document.getElementById('csv_cost_multiplier');
+            const csvMultiplierHintEl = document.getElementById('csvMultiplierHint');
+            const saveCsvMultiplierBtn = document.getElementById('saveCsvMultiplierBtn');
             const csvBatchSyncStatus = document.getElementById('csvBatchSyncStatus');
             const csvRefreshLocalBtn = document.getElementById('csvRefreshLocalBtn');
             const csvChannelModelsDatalist = document.getElementById('csv-channel-models');
@@ -1035,12 +1329,17 @@
                     agg.upstream_tokens += Number(g.upstream_tokens || 0);
                 });
 
-                const rows = Array.from(byModel.values()).map(r => ({
-                    ...r,
-                    effective_cost: Number(r[costCol] || 0) * mult,
-                    target_model: (csvState.modelMapping[r.csv_model] ?? r.csv_model).trim(),
-                    checked: csvState.checkedModels[r.csv_model] !== false,
-                }));
+                const rows = Array.from(byModel.values()).map(r => {
+                    const rawCost = Number(r[costCol] || 0);
+                    return {
+                        ...r,
+                        raw_cost: rawCost,
+                        effective_cost: rawCost * mult,
+                        multiplier: mult,
+                        target_model: (csvState.modelMapping[r.csv_model] ?? r.csv_model).trim(),
+                        checked: csvState.checkedModels[r.csv_model] !== false,
+                    };
+                });
 
                 rows.sort((a, b) => {
                     if (b.effective_cost !== a.effective_cost) {
@@ -1182,8 +1481,17 @@
 
                     // 4. 上游费用
                     const tdUp = document.createElement('td');
-                    tdUp.className = 'px-3 py-2.5 text-right font-semibold whitespace-nowrap';
-                    tdUp.textContent = `$${formatAmount(row.effective_cost)}`;
+                    tdUp.className = 'px-3 py-2.5 text-right whitespace-nowrap';
+                    const upMain = document.createElement('div');
+                    upMain.className = 'font-semibold';
+                    upMain.textContent = `$${formatAmount(row.effective_cost)}`;
+                    tdUp.appendChild(upMain);
+                    if (row.multiplier !== 1) {
+                        const upSub = document.createElement('div');
+                        upSub.className = 'text-xs text-gray-400';
+                        upSub.textContent = `原 $${formatAmount(row.raw_cost)} ×${formatMultiplier(row.multiplier)}`;
+                        tdUp.appendChild(upSub);
+                    }
                     tr.appendChild(tdUp);
 
                     // 5. 我方同期消费
@@ -1384,6 +1692,12 @@
                     }
 
                     csvNoteEl.value = `CSV 导入：${parsed.file_name}`;
+                    if (payload.channel_multiplier !== undefined && payload.channel_multiplier !== null) {
+                        syncChannelMultiplierUI(csvChannelEl.value, payload.channel_multiplier);
+                        csvMultiplierEl.value = formatMultiplier(payload.channel_multiplier);
+                        csvMultiplierHintEl.textContent = `已加载该渠道倍率 ×${formatMultiplier(payload.channel_multiplier)}（导入时自动保存）`;
+                        csvMultiplierHintEl.className = 'text-xs text-gray-400 mt-0.5';
+                    }
                     csvBatchSyncStatus.textContent = `已按推荐窗口 ${parsed.suggested_window.label}（约 ${parsed.suggested_window.days} 天）核对我方日志`;
 
                     updateCsvDatalist(payload.channel_models || []);
@@ -1399,7 +1713,14 @@
             });
 
             csvChannelEl.addEventListener('change', () => {
+                const saved = getSavedChannelMultiplier(csvChannelEl.value);
+                csvMultiplierEl.value = formatMultiplier(saved);
+                csvMultiplierHintEl.textContent = csvChannelEl.value
+                    ? `已加载该渠道倍率 ×${formatMultiplier(saved)}（导入时自动保存）`
+                    : '导入时自动保存到该渠道';
+                csvMultiplierHintEl.className = 'text-xs text-gray-400 mt-0.5';
                 if (csvState) {
+                    renderCsvTable();
                     refreshBatchLocal();
                 }
             });
@@ -1412,9 +1733,19 @@
                 }
             });
             csvMultiplierEl.addEventListener('input', () => {
+                csvMultiplierHintEl.textContent = '导入或点「仅保存」将持久化该渠道倍率';
+                csvMultiplierHintEl.className = 'text-xs text-gray-500 mt-0.5';
                 if (csvState) {
                     renderCsvTable();
                 }
+            });
+            saveCsvMultiplierBtn.addEventListener('click', () => {
+                persistChannelMultiplier(
+                    csvChannelEl.value,
+                    csvMultiplierEl.value,
+                    csvMultiplierHintEl,
+                    saveCsvMultiplierBtn
+                );
             });
 
             csvSelectAllEl.addEventListener('change', () => {
@@ -1448,7 +1779,7 @@
                 rows.forEach((row, idx) => {
                     const fields = {
                         model_name: row.target_model,
-                        upstream_cost: row.effective_cost.toFixed(4),
+                        upstream_raw_cost: row.raw_cost.toFixed(4),
                         upstream_request_count: String(row.row_count),
                         upstream_tokens: String(row.upstream_tokens),
                     };

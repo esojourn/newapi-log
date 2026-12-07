@@ -58,6 +58,10 @@ Route::middleware('admin')->group(function () {
         ->middleware('throttle:60,1')->name('admin.channel-costs.batch-preview');
     Route::post('/admin/channel-costs/import', [ChannelCostController::class, 'import'])
         ->middleware('throttle:20,1')->name('admin.channel-costs.import');
+    Route::post('/admin/channel-costs/channel-multiplier', [ChannelCostController::class, 'saveChannelMultiplier'])
+        ->middleware('throttle:60,1')->name('admin.channel-costs.multiplier');
+    Route::post('/admin/channel-costs/channel-multipliers', [ChannelCostController::class, 'saveChannelMultipliers'])
+        ->middleware('throttle:30,1')->name('admin.channel-costs.multipliers');
     Route::post('/admin/channel-costs', [ChannelCostController::class, 'store'])
         ->middleware('throttle:30,1')->name('admin.channel-costs.store');
     Route::post('/admin/channel-costs/{record}/recalculate', [ChannelCostController::class, 'recalculate'])

@@ -3,6 +3,7 @@
 namespace App\Services;
 
 use App\Http\Controllers\StatsController;
+use App\Models\ChannelCostMultiplier;
 use App\Models\ChannelCostRecord;
 use App\Support\Quota;
 use Carbon\Carbon;
@@ -152,13 +153,77 @@ class ChannelCostService
     }
 
     /**
-     * 读取可供选择/筛选的渠道列表（按优先级、权重降序，同配置按 ID 升序），
-     * 并补入已录入台账但外部已删除的历史渠道。只读 ID、名称、排序字段，不碰密钥。
+     * 读取数据库中已保存的所有渠道上游倍率映射：channel_id => upstream_multiplier。
      *
-     * @return array<int, array{id: int, name: string, deleted: bool}>
+     * @return array<int, float>
+     */
+    public function getChannelMultiplierMap(): array
+    {
+        $rows = ChannelCostMultiplier::query()->get(['channel_id', 'upstream_multiplier']);
+        $map = [];
+        foreach ($rows as $row) {
+            $map[(int) $row->channel_id] = (float) $row->upstream_multiplier;
+        }
+
+        return $map;
+    }
+
+    /**
+     * 读取指定渠道的上游倍率，未配置时默认 1.0。
+     */
+    public function getChannelMultiplier(int $channelId): float
+    {
+        $value = ChannelCostMultiplier::query()
+            ->where('channel_id', $channelId)
+            ->value('upstream_multiplier');
+
+        return $value !== null ? (float) $value : ChannelCostMultiplier::DEFAULT_MULTIPLIER;
+    }
+
+    /**
+     * 持久化保存单个渠道的上游倍率。
+     */
+    public function saveChannelMultiplier(int $channelId, float $multiplier): ChannelCostMultiplier
+    {
+        return ChannelCostMultiplier::updateOrCreate(
+            ['channel_id' => $channelId],
+            ['upstream_multiplier' => round($multiplier, 4)]
+        );
+    }
+
+    /**
+     * 批量持久化保存多个渠道的上游倍率。
+     *
+     * @param  array<int, float>  $multipliers  channel_id => upstream_multiplier
+     */
+    public function saveChannelMultipliers(array $multipliers): int
+    {
+        $saved = 0;
+        DB::connection('alerts')->transaction(function () use ($multipliers, &$saved): void {
+            foreach ($multipliers as $channelId => $multiplier) {
+                $id = (int) $channelId;
+                if ($id <= 0) {
+                    continue;
+                }
+                $this->saveChannelMultiplier($id, (float) $multiplier);
+                $saved++;
+            }
+        });
+
+        return $saved;
+    }
+
+    /**
+     * 读取可供选择/筛选的渠道列表（按优先级、权重降序，同配置按 ID 升序），
+     * 并补入已录入台账但外部已删除的历史渠道，以及数据库中已保存的上游渠道倍率。
+     * 只读 ID、名称、排序字段，不碰密钥。
+     *
+     * @return array<int, array{id: int, name: string, deleted: bool, upstream_multiplier: float, has_saved_multiplier: bool}>
      */
     public function listChannels(): array
     {
+        $multiplierMap = $this->getChannelMultiplierMap();
+
         $rows = DB::table('channels')
             ->select(['id', 'name'])
             ->orderByRaw('COALESCE(priority, 0) DESC')
@@ -176,6 +241,8 @@ class ChannelCostService
                 'id' => $id,
                 'name' => $name !== '' ? $name : '未命名渠道',
                 'deleted' => false,
+                'upstream_multiplier' => $multiplierMap[$id] ?? ChannelCostMultiplier::DEFAULT_MULTIPLIER,
+                'has_saved_multiplier' => array_key_exists($id, $multiplierMap),
             ];
         }
 
@@ -195,6 +262,8 @@ class ChannelCostService
                 'id' => $id,
                 'name' => $name !== '' ? $name : '已删除渠道',
                 'deleted' => true,
+                'upstream_multiplier' => $multiplierMap[$id] ?? ChannelCostMultiplier::DEFAULT_MULTIPLIER,
+                'has_saved_multiplier' => array_key_exists($id, $multiplierMap),
             ];
         }
 
@@ -208,6 +277,15 @@ class ChannelCostService
         }
 
         return DB::table('logs')->where('channel_id', $channelId)->exists();
+    }
+
+    public function channelExistsForConfig(int $channelId): bool
+    {
+        if ($this->channelExistsInUpstreamOrLogs($channelId)) {
+            return true;
+        }
+
+        return ChannelCostRecord::query()->where('channel_id', $channelId)->exists();
     }
 
     public function resolveChannelName(int $channelId): string
@@ -367,7 +445,9 @@ class ChannelCostService
         $completionTokens = (int) ($row->total_completion_tokens ?? 0);
         $totalTokens = $totalInputTokens + $completionTokens;
         $localQuota = (int) ($row->total_quota ?? 0);
-        $localCost = Quota::toAmount($localQuota);
+        $localMultiplier = ChannelCostRecord::LOCAL_COST_MULTIPLIER;
+        $localBaseCost = Quota::toAmount($localQuota);
+        $localCost = ChannelCostRecord::localAmountFromQuota($localQuota, $localMultiplier);
         $requestCount = (int) ($row->request_count ?? 0);
 
         $cacheHitRate = $totalInputTokens > 0
@@ -379,6 +459,8 @@ class ChannelCostService
 
         return [
             'local_quota' => $localQuota,
+            'local_base_cost' => $localBaseCost,
+            'local_multiplier' => $localMultiplier,
             'local_cost' => $localCost,
             'request_count' => $requestCount,
             'total_tokens' => $totalTokens,
@@ -411,7 +493,7 @@ class ChannelCostService
         return $rows->map(fn ($row) => [
             'model_name' => (string) $row->model_name,
             'request_count' => (int) $row->request_count,
-            'local_cost' => Quota::toAmount((int) $row->total_quota),
+            'local_cost' => ChannelCostRecord::localAmountFromQuota((int) $row->total_quota),
         ])->all();
     }
 
@@ -463,41 +545,67 @@ class ChannelCostService
         int $channelId,
         string $modelName,
         string $queriedAtInput,
-        float $upstreamCost,
+        float $upstreamRawCost,
         ?string $note = null,
-        int $windowDays = ChannelCostRecord::DEFAULT_WINDOW_DAYS
+        int $windowDays = ChannelCostRecord::DEFAULT_WINDOW_DAYS,
+        ?float $upstreamMultiplier = null
     ): ChannelCostRecord {
         $window = $this->resolveWindow($queriedAtInput, $windowDays);
         $usage = $this->queryLocalUsage($channelId, $modelName, $window['window_start_at'], $window['window_end_at']);
         $channelName = $this->resolveChannelName($channelId);
 
-        return ChannelCostRecord::create([
-            'channel_id' => $channelId,
-            'channel_name' => $channelName,
-            'model_name' => trim($modelName),
-            'queried_at' => $window['queried_at'],
-            'window_days' => $window['window_days'],
-            'window_start_at' => $window['window_start_at'],
-            'window_end_at' => $window['window_end_at'],
-            'upstream_cost' => round($upstreamCost, 4),
-            'source' => ChannelCostRecord::SOURCE_MANUAL,
-            'local_quota' => $usage['local_quota'],
-            'local_cost' => $usage['local_cost'],
-            'request_count' => $usage['request_count'],
-            'total_tokens' => $usage['total_tokens'],
-            'cache_tokens' => $usage['cache_tokens'],
-            'total_input_tokens' => $usage['total_input_tokens'],
-            'note' => ($note !== null && trim($note) !== '') ? Str::limit(trim($note), 500, '') : null,
-        ]);
+        return DB::connection('alerts')->transaction(function () use (
+            $channelId,
+            $channelName,
+            $modelName,
+            $window,
+            $upstreamRawCost,
+            $upstreamMultiplier,
+            $usage,
+            $note
+        ): ChannelCostRecord {
+            if ($upstreamMultiplier !== null) {
+                $multiplier = round($upstreamMultiplier, 4);
+                $this->saveChannelMultiplier($channelId, $multiplier);
+            } else {
+                $multiplier = $this->getChannelMultiplier($channelId);
+            }
+
+            $rawCost = round($upstreamRawCost, 4);
+            $effectiveUpstreamCost = ChannelCostRecord::applyUpstreamMultiplier($rawCost, $multiplier);
+
+            return ChannelCostRecord::create([
+                'channel_id' => $channelId,
+                'channel_name' => $channelName,
+                'model_name' => trim($modelName),
+                'queried_at' => $window['queried_at'],
+                'window_days' => $window['window_days'],
+                'window_start_at' => $window['window_start_at'],
+                'window_end_at' => $window['window_end_at'],
+                'upstream_raw_cost' => $rawCost,
+                'upstream_multiplier' => $multiplier,
+                'upstream_cost' => $effectiveUpstreamCost,
+                'source' => ChannelCostRecord::SOURCE_MANUAL,
+                'local_quota' => $usage['local_quota'],
+                'local_multiplier' => ChannelCostRecord::LOCAL_COST_MULTIPLIER,
+                'local_cost' => $usage['local_cost'],
+                'request_count' => $usage['request_count'],
+                'total_tokens' => $usage['total_tokens'],
+                'cache_tokens' => $usage['cache_tokens'],
+                'total_input_tokens' => $usage['total_input_tokens'],
+                'note' => ($note !== null && trim($note) !== '') ? Str::limit(trim($note), 500, '') : null,
+            ]);
+        });
     }
 
     /**
      * 批量导入 CSV 确认后的多模型上游消费记录。
-     * 服务端重新按 [windowStart, windowEnd) 聚合我方日志，不信任前端计算的本地消耗。
+     * 服务端重新按 [windowStart, windowEnd) 聚合我方日志，并按渠道上游倍率折算上游费用，不信任前端计算结果。
      *
      * @param  array<int, array{
      *     model_name: string,
-     *     upstream_cost: float,
+     *     upstream_raw_cost?: float|string,
+     *     upstream_cost?: float|string,
      *     upstream_request_count?: ?int,
      *     upstream_tokens?: ?int,
      *     note?: ?string
@@ -507,7 +615,8 @@ class ChannelCostService
      *     updated: int,
      *     skipped: int,
      *     channel_name: string,
-     *     window_days: int
+     *     window_days: int,
+     *     upstream_multiplier: float
      * }
      */
     public function importBatch(
@@ -516,7 +625,8 @@ class ChannelCostService
         Carbon $windowEnd,
         array $items,
         string $duplicateMode = 'update',
-        ?string $defaultNote = null
+        ?string $defaultNote = null,
+        ?float $upstreamMultiplier = null
     ): array {
         // 合并映射到同一个我方模型的条目，避免重复统计我方同期消耗
         $merged = [];
@@ -525,7 +635,9 @@ class ChannelCostService
             if ($model === '') {
                 continue;
             }
-            $cost = (float) ($item['upstream_cost'] ?? 0);
+            $rawCost = (isset($item['upstream_raw_cost']) && $item['upstream_raw_cost'] !== '')
+                ? (float) $item['upstream_raw_cost']
+                : (float) ($item['upstream_cost'] ?? 0);
             $reqCount = isset($item['upstream_request_count']) && $item['upstream_request_count'] !== ''
                 ? max(0, (int) $item['upstream_request_count'])
                 : null;
@@ -539,13 +651,13 @@ class ChannelCostService
             if (!isset($merged[$model])) {
                 $merged[$model] = [
                     'model_name' => $model,
-                    'upstream_cost' => $cost,
+                    'upstream_raw_cost' => $rawCost,
                     'upstream_request_count' => $reqCount,
                     'upstream_tokens' => $tokens,
                     'notes' => $itemNote !== null ? [$itemNote] : [],
                 ];
             } else {
-                $merged[$model]['upstream_cost'] += $cost;
+                $merged[$model]['upstream_raw_cost'] += $rawCost;
                 if ($reqCount !== null) {
                     $merged[$model]['upstream_request_count'] = ($merged[$model]['upstream_request_count'] ?? 0) + $reqCount;
                 }
@@ -577,6 +689,7 @@ class ChannelCostService
             'skipped' => 0,
             'channel_name' => $channelName,
             'window_days' => $windowDays,
+            'upstream_multiplier' => ChannelCostMultiplier::DEFAULT_MULTIPLIER,
         ];
 
         DB::connection('alerts')->transaction(function () use (
@@ -590,8 +703,17 @@ class ChannelCostService
             $windowEnd,
             $duplicateMode,
             $cleanDefaultNote,
+            $upstreamMultiplier,
             &$stats
         ): void {
+            if ($upstreamMultiplier !== null) {
+                $multiplier = round($upstreamMultiplier, 4);
+                $this->saveChannelMultiplier($channelId, $multiplier);
+            } else {
+                $multiplier = $this->getChannelMultiplier($channelId);
+            }
+            $stats['upstream_multiplier'] = $multiplier;
+
             $existingMap = $duplicateMode === 'create'
                 ? []
                 : $this->findExistingWindowRecordMap($channelId, array_keys($merged), $windowStart, $windowEnd);
@@ -601,6 +723,8 @@ class ChannelCostService
                 $noteText = $entry['notes'] !== []
                     ? Str::limit(implode('；', $entry['notes']), 500, '')
                     : $cleanDefaultNote;
+                $rawCost = round($entry['upstream_raw_cost'], 4);
+                $effectiveUpstreamCost = ChannelCostRecord::applyUpstreamMultiplier($rawCost, $multiplier);
 
                 $payload = [
                     'channel_id' => $channelId,
@@ -610,11 +734,14 @@ class ChannelCostService
                     'window_days' => $windowDays,
                     'window_start_at' => $windowStart,
                     'window_end_at' => $windowEnd,
-                    'upstream_cost' => round($entry['upstream_cost'], 4),
+                    'upstream_raw_cost' => $rawCost,
+                    'upstream_multiplier' => $multiplier,
+                    'upstream_cost' => $effectiveUpstreamCost,
                     'source' => ChannelCostRecord::SOURCE_CSV,
                     'upstream_request_count' => $entry['upstream_request_count'],
                     'upstream_tokens' => $entry['upstream_tokens'],
                     'local_quota' => $usage['local_quota'],
+                    'local_multiplier' => ChannelCostRecord::LOCAL_COST_MULTIPLIER,
                     'local_cost' => $usage['local_cost'],
                     'request_count' => $usage['request_count'],
                     'total_tokens' => $usage['total_tokens'],
@@ -659,8 +786,18 @@ class ChannelCostService
             $record->channel_name = Str::limit(trim($latestName), 255, '');
         }
 
+        $currentMultiplier = $this->getChannelMultiplier((int) $record->channel_id);
+        $rawUpstream = $record->upstream_raw_cost !== null
+            ? (float) $record->upstream_raw_cost
+            : (float) $record->upstream_cost;
+        $effectiveUpstream = ChannelCostRecord::applyUpstreamMultiplier($rawUpstream, $currentMultiplier);
+
         $record->fill([
+            'upstream_raw_cost' => round($rawUpstream, 4),
+            'upstream_multiplier' => $currentMultiplier,
+            'upstream_cost' => $effectiveUpstream,
             'local_quota' => $usage['local_quota'],
+            'local_multiplier' => ChannelCostRecord::LOCAL_COST_MULTIPLIER,
             'local_cost' => $usage['local_cost'],
             'request_count' => $usage['request_count'],
             'total_tokens' => $usage['total_tokens'],
@@ -715,6 +852,9 @@ class ChannelCostService
                 'window_end_at' => $record->window_end_at,
                 'window_days' => (int) $record->window_days,
                 'local_cost' => (float) $record->local_cost,
+                'local_multiplier' => (float) ($record->local_multiplier ?: 1.0),
+                'upstream_raw_cost' => $record->upstream_raw_cost !== null ? (float) $record->upstream_raw_cost : null,
+                'upstream_multiplier' => (float) ($record->upstream_multiplier ?? 1.0),
                 'upstream_cost' => (float) $record->upstream_cost,
                 'request_count' => (int) $record->request_count,
                 'total_tokens' => (int) $record->total_tokens,
