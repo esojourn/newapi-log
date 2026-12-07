@@ -29,6 +29,7 @@
                 {{-- 预警通知 --}}
                 <a href="{{ route('admin.alerts') }}" class="text-sm text-gray-500 hover:text-gray-700 transition">预警通知</a>
                 <a href="{{ route('admin.channel-recovery') }}" class="text-sm text-gray-500 hover:text-gray-700 transition">渠道恢复</a>
+                <a href="{{ route('admin.channel-costs') }}" class="text-sm text-gray-500 hover:text-gray-700 transition">渠道成本</a>
                 {{-- 登出 --}}
                 <form method="POST" action="{{ route('admin.logout') }}" class="inline">
                     @csrf

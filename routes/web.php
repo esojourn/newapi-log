@@ -4,6 +4,7 @@ use Illuminate\Support\Facades\Route;
 use Illuminate\Http\Request;
 use App\Http\Controllers\AdminController;
 use App\Http\Controllers\AlertController;
+use App\Http\Controllers\ChannelCostController;
 use App\Http\Controllers\ChannelRecoveryController;
 use App\Http\Controllers\StatsController;
 
@@ -49,6 +50,20 @@ Route::middleware('admin')->group(function () {
     Route::get('/admin/channel-recovery', [ChannelRecoveryController::class, 'index'])->name('admin.channel-recovery');
     Route::post('/admin/channel-recovery', [ChannelRecoveryController::class, 'save'])
         ->middleware('throttle:20,1')->name('admin.channel-recovery.save');
+    Route::get('/admin/channel-costs', [ChannelCostController::class, 'index'])->name('admin.channel-costs');
+    Route::get('/admin/channel-costs/preview', [ChannelCostController::class, 'preview'])->name('admin.channel-costs.preview');
+    Route::post('/admin/channel-costs/csv-preview', [ChannelCostController::class, 'csvPreview'])
+        ->middleware('throttle:20,1')->name('admin.channel-costs.csv-preview');
+    Route::post('/admin/channel-costs/batch-preview', [ChannelCostController::class, 'batchPreview'])
+        ->middleware('throttle:60,1')->name('admin.channel-costs.batch-preview');
+    Route::post('/admin/channel-costs/import', [ChannelCostController::class, 'import'])
+        ->middleware('throttle:20,1')->name('admin.channel-costs.import');
+    Route::post('/admin/channel-costs', [ChannelCostController::class, 'store'])
+        ->middleware('throttle:30,1')->name('admin.channel-costs.store');
+    Route::post('/admin/channel-costs/{record}/recalculate', [ChannelCostController::class, 'recalculate'])
+        ->whereNumber('record')->middleware('throttle:20,1')->name('admin.channel-costs.recalculate');
+    Route::delete('/admin/channel-costs/{record}', [ChannelCostController::class, 'destroy'])
+        ->whereNumber('record')->middleware('throttle:30,1')->name('admin.channel-costs.destroy');
     Route::get('/admin/user/{tokenName}', [StatsController::class, 'userDetail'])->name('admin.user.detail');
     Route::get('/admin/user/{tokenName}/logs', [StatsController::class, 'userLogs'])->name('admin.user.logs');
     Route::get('/admin/user/{tokenName}/logs/export', [StatsController::class, 'userLogsExport'])->name('admin.user.logs.export');

@@ -58,6 +58,7 @@
             <div class="flex items-center gap-4 text-sm">
                 <a href="{{ route('admin.dashboard') }}" class="text-gray-500 hover:text-gray-700">统计仪表盘</a>
                 <a href="{{ route('admin.alerts') }}" class="text-gray-500 hover:text-gray-700">预警通知</a>
+                <a href="{{ route('admin.channel-costs') }}" class="text-gray-500 hover:text-gray-700">渠道成本</a>
                 <form method="POST" action="{{ route('admin.logout') }}">
                     @csrf
                     <button type="submit" class="text-gray-500 hover:text-red-600">登出</button>

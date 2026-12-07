@@ -244,11 +244,19 @@ class StatsController extends Controller
      */
     private function selectOverviewCache($query)
     {
+        return $this->appendCacheTokenTotals($query)
+            ->selectRaw("COALESCE(SUM({$this->cacheSavedQuotaExpr()}), 0) as cache_saved_quota");
+    }
+
+    /**
+     * 追加与仪表盘总览完全同口径的缓存分段输入 Token 汇总字段。
+     */
+    public function appendCacheTokenTotals($query)
+    {
         return $query
             ->selectRaw("COALESCE(SUM({$this->otherInt('cache_tokens')}), 0) as total_cache_tokens")
             ->selectRaw("COALESCE(SUM({$this->cacheCreationTotalExpr()}), 0) as total_cache_creation_tokens")
-            ->selectRaw("COALESCE(SUM({$this->uncachedPromptExpr()}), 0) as total_uncached_prompt_tokens")
-            ->selectRaw("COALESCE(SUM({$this->cacheSavedQuotaExpr()}), 0) as cache_saved_quota");
+            ->selectRaw("COALESCE(SUM({$this->uncachedPromptExpr()}), 0) as total_uncached_prompt_tokens");
     }
 
     /**
