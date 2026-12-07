@@ -811,6 +811,143 @@ class ChannelCostsTest extends TestCase
         $this->assertEquals(30.0, $legacy->local_cost);
     }
 
+    public function test_csv_preview_supports_modelproxy_daily_utc_summary_format_and_clamps_today_window(): void
+    {
+        Carbon::setTestNow(Carbon::parse('2026-12-07 17:30:00', 'Asia/Shanghai'));
+
+        try {
+            DB::table('channels')->insert(['id' => 30, 'name' => 'Relay-ModelProxy']);
+
+            // 属于 UTC 2026-11-30 23:59:59，不应计入 2026-12-01(UTC) 起算的窗口
+            $this->insertLog('2026-12-01 07:59:59', 30, 'claude-opus-5-5', 5000000, 10000, 5000);
+            // 属于 UTC 2026-12-01 00:00:00，应计入：基础 $10 => ×3 $30
+            $this->insertLog('2026-12-01 08:00:00', 30, 'claude-opus-5-5', 5000000, 100000, 50000);
+            // 属于 UTC 2026-12-07 09:00:00，应计入：基础 $5 => ×3 $15
+            $this->insertLog('2026-12-07 17:00:00', 30, 'claude-opus-5', 2500000, 40000, 10000);
+
+            $csvContent = implode("\n", [
+                'date_utc,model,requests,input_tokens,cache_read_tokens,cache_write_tokens,output_tokens,cost_usd',
+                '2026-12-07,claude-opus-5,18,36,1746064,320651,10730,0.526792',
+                '2026-12-07,claude-opus-5-5,59,30370,4238698,1594787,84318,1.434939',
+                '2026-12-04,claude-opus-5,255,46406,19643136,2036946,422767,5.272918',
+                '2026-12-03,claude-opus-5-5,1458,1265395,118273127,8914458,2071529,15.501761',
+                '2026-12-01,claude-opus-5-5,74,35710,0,0,30562,0.056606',
+            ]);
+
+            $file = UploadedFile::fake()->createWithContent('modelproxy-usage-personal-30d.csv', $csvContent);
+
+            $response = $this->withSession(['admin_authenticated' => true])
+                ->post('/admin/channel-costs/csv-preview', [
+                    'channel_id' => 30,
+                    'csv_file' => $file,
+                ], ['Accept' => 'application/json']);
+
+            $response->assertOk();
+            $payload = $response->json();
+            $parsed = $payload['parsed'];
+
+            $this->assertSame('modelproxy-usage-personal-30d.csv', $parsed['file_name']);
+            $this->assertSame(5, $parsed['row_count']);
+            $this->assertSame(1864, $parsed['request_count']);
+            $this->assertTrue($parsed['has_request_count']);
+            $this->assertFalse($parsed['has_original_cost']);
+            $this->assertSame([], $parsed['api_keys']);
+            $this->assertSame([
+                'min' => '2026-12-01',
+                'max' => '2026-12-07',
+                'timezone' => 'UTC',
+            ], $parsed['date_range']);
+            $this->assertSame('csv_dates_utc', $parsed['suggested_window']['source']);
+            $this->assertSame('2026-12-01 08:00:00', $parsed['suggested_window']['start']);
+            $this->assertSame('2026-12-07 17:31:00', $parsed['suggested_window']['end']);
+
+            $groupsByModel = [];
+            foreach ($parsed['groups'] as $g) {
+                $groupsByModel[$g['csv_model']] = $g;
+            }
+            $this->assertSame(3, $groupsByModel['claude-opus-5-5']['row_count']);
+            $this->assertSame(1591, $groupsByModel['claude-opus-5-5']['request_count']);
+            $this->assertEquals(16.993306, $groupsByModel['claude-opus-5-5']['billed_cost']);
+            $this->assertSame(136538954, $groupsByModel['claude-opus-5-5']['upstream_tokens']);
+            $this->assertSame(2, $groupsByModel['claude-opus-5']['row_count']);
+            $this->assertSame(273, $groupsByModel['claude-opus-5']['request_count']);
+            $this->assertEquals(5.79971, $groupsByModel['claude-opus-5']['billed_cost']);
+
+            // 我方同期消费只计入 08:00:00 起算的日志，未包含 07:59:59
+            $this->assertEquals(30.0, $payload['local_usage_by_model']['claude-opus-5-5']['local_cost']);
+            $this->assertEquals(15.0, $payload['local_usage_by_model']['claude-opus-5']['local_cost']);
+
+            // 用推荐窗口直接提交批量导入，验证不触发「晚于今日末尾」且 upstream_request_count 为真实请求数
+            $this->withSession(['admin_authenticated' => true])
+                ->post('/admin/channel-costs/import', [
+                    'channel_id' => 30,
+                    'window_start_at' => $parsed['suggested_window']['start_input'],
+                    'window_end_at' => $parsed['suggested_window']['end_input'],
+                    'upstream_multiplier' => '1',
+                    'duplicate_mode' => 'update',
+                    'note' => 'CSV 导入：modelproxy-usage-personal-30d.csv',
+                    'items' => [
+                        [
+                            'model_name' => 'claude-opus-5-5',
+                            'upstream_raw_cost' => '16.993306',
+                            'upstream_request_count' => 1591,
+                            'upstream_tokens' => 136538954,
+                        ],
+                    ],
+                ])
+                ->assertRedirect('/admin/channel-costs')
+                ->assertSessionHasNoErrors();
+
+            $rec = ChannelCostRecord::where('channel_id', 30)
+                ->where('model_name', 'claude-opus-5-5')
+                ->firstOrFail();
+            $this->assertSame(1591, $rec->upstream_request_count);
+            $this->assertSame(136538954, $rec->upstream_tokens);
+            $this->assertEquals(16.9933, $rec->upstream_cost);
+            $this->assertEquals(30.0, $rec->local_cost);
+        } finally {
+            Carbon::setTestNow();
+        }
+    }
+
+    public function test_csv_preview_uses_full_utc_day_end_for_past_daily_summary_dates(): void
+    {
+        Carbon::setTestNow(Carbon::parse('2026-12-10 10:00:00', 'Asia/Shanghai'));
+
+        try {
+            DB::table('channels')->insert(['id' => 31, 'name' => 'Relay-ModelProxy-Past']);
+
+            // UTC 2026-12-04 23:30:00 (= Asia/Shanghai 2026-12-05 07:30:00)，应计入
+            $this->insertLog('2026-12-05 07:30:00', 31, 'claude-sonnet-5-5', 1000000, 10000, 2000); // 基础 $2 => ×3 $6
+            // UTC 2026-12-05 00:00:00 (= Asia/Shanghai 2026-12-05 08:00:00)，刚好落在窗口右边界外，不计入
+            $this->insertLog('2026-12-05 08:00:00', 31, 'claude-sonnet-5-5', 2000000, 20000, 4000);
+
+            $csvContent = implode("\n", [
+                'date_utc,model,requests,input_tokens,cache_read_tokens,cache_write_tokens,output_tokens,cost_usd',
+                '2026-12-04,claude-sonnet-5-5,38,778584,67603,67654,313117,0.411009',
+                '2026-12-01,claude-sonnet-5-5,10,100000,0,0,20000,0.100000',
+            ]);
+
+            $file = UploadedFile::fake()->createWithContent('modelproxy-past.csv', $csvContent);
+
+            $response = $this->withSession(['admin_authenticated' => true])
+                ->post('/admin/channel-costs/csv-preview', [
+                    'channel_id' => 31,
+                    'csv_file' => $file,
+                ], ['Accept' => 'application/json']);
+
+            $response->assertOk();
+            $payload = $response->json();
+
+            $this->assertSame('2026-12-01 08:00:00', $payload['parsed']['suggested_window']['start']);
+            $this->assertSame('2026-12-05 08:00:00', $payload['parsed']['suggested_window']['end']);
+            $this->assertSame(4, $payload['parsed']['suggested_window']['days']);
+            $this->assertEquals(6.0, $payload['local_usage_by_model']['claude-sonnet-5-5']['local_cost']);
+        } finally {
+            Carbon::setTestNow();
+        }
+    }
+
     private function insertLog(
         string $time,
         int $channelId,

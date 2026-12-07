@@ -345,8 +345,8 @@
 
                     <div class="md:col-span-2">
                         <label for="csv_file_input" class="block text-sm font-medium text-gray-700 mb-1">
-                            上游消费明细 CSV 文件
-                            <span class="text-xs font-normal text-gray-400 ml-1">支持含 Time / API Key Name / Model / Billed Cost / Original Cost 的导出文件（上限 20 MB）</span>
+                            上游消费明细 / 汇总 CSV 文件
+                            <span class="text-xs font-normal text-gray-400 ml-1">支持逐条明细（Time / Model / Billed Cost）或按日汇总（date_utc / model / requests / cost_usd）（上限 20 MB）</span>
                         </label>
                         <div class="flex flex-wrap items-center gap-3">
                             <input type="file" id="csv_file_input" accept=".csv,.txt,text/csv"
@@ -404,7 +404,7 @@
                         <div>
                             <label for="csv_cost_column" class="block text-xs font-medium text-gray-700 mb-1">上游费用列</label>
                             <select id="csv_cost_column" class="alz-input w-full text-xs">
-                                <option value="billed_cost">Billed Cost（折后实付）</option>
+                                <option value="billed_cost">Billed Cost / Cost USD（实付费用）</option>
                                 <option value="original_cost">Original Cost（原价）</option>
                             </select>
                         </div>
@@ -1317,6 +1317,7 @@
                         byModel.set(key, {
                             csv_model: key,
                             row_count: 0,
+                            request_count: 0,
                             billed_cost: 0,
                             original_cost: 0,
                             upstream_tokens: 0,
@@ -1324,6 +1325,7 @@
                     }
                     const agg = byModel.get(key);
                     agg.row_count += Number(g.row_count || 0);
+                    agg.request_count += Number(g.request_count ?? g.row_count ?? 0);
                     agg.billed_cost += Number(g.billed_cost || 0);
                     agg.original_cost += Number(g.original_cost || 0);
                     agg.upstream_tokens += Number(g.upstream_tokens || 0);
@@ -1377,7 +1379,7 @@
                     });
 
                     const span = document.createElement('span');
-                    span.textContent = `${k.name}（${Number(k.row_count).toLocaleString()}次 · $${formatAmount(k.billed_cost)}）`;
+                    span.textContent = `${k.name}（${Number(k.request_count ?? k.row_count).toLocaleString()}次 · $${formatAmount(k.billed_cost)}）`;
 
                     label.appendChild(cb);
                     label.appendChild(span);
@@ -1457,7 +1459,8 @@
 
                     const subLine = document.createElement('div');
                     subLine.className = 'text-xs text-gray-400 mt-0.5';
-                    subLine.textContent = `${row.row_count.toLocaleString()}次 · ${row.upstream_tokens.toLocaleString()} Tokens`;
+                    const callCount = Number(row.request_count ?? row.row_count ?? 0);
+                    subLine.textContent = `${callCount.toLocaleString()}次 · ${row.upstream_tokens.toLocaleString()} Tokens`;
 
                     tdModel.appendChild(nameLine);
                     tdModel.appendChild(subLine);
@@ -1675,10 +1678,16 @@
                     };
 
                     csvSummaryFileName.textContent = parsed.file_name;
-                    csvSummaryCounts.textContent = `共 ${Number(parsed.row_count).toLocaleString()} 条有效记录${parsed.skipped_rows > 0 ? '（跳过 ' + parsed.skipped_rows + ' 条）' : ''} · Billed $${formatAmount(parsed.total_billed_cost)}${parsed.has_original_cost ? ' · 原价 $' + formatAmount(parsed.total_original_cost) : ''}`;
-                    csvSummaryTimeRange.textContent = parsed.min_time && parsed.max_time
-                        ? `CSV 明细时间：${parsed.min_time} ~ ${parsed.max_time}`
-                        : `推荐窗口：${parsed.suggested_window.label}`;
+                    const skippedText = parsed.skipped_rows > 0 ? `（跳过 ${parsed.skipped_rows} 条）` : '';
+                    const origText = parsed.has_original_cost ? ` · 原价 $${formatAmount(parsed.total_original_cost)}` : '';
+                    csvSummaryCounts.textContent = parsed.has_request_count
+                        ? `共 ${Number(parsed.row_count).toLocaleString()} 行汇总（${Number(parsed.request_count).toLocaleString()} 次上游调用）${skippedText} · 费用 $${formatAmount(parsed.total_billed_cost)}${origText}`
+                        : `共 ${Number(parsed.row_count).toLocaleString()} 条有效记录${skippedText} · Billed $${formatAmount(parsed.total_billed_cost)}${origText}`;
+                    csvSummaryTimeRange.textContent = parsed.date_range
+                        ? `CSV 日期（${parsed.date_range.timezone}）：${parsed.date_range.min} ~ ${parsed.date_range.max}`
+                        : (parsed.min_time && parsed.max_time
+                            ? `CSV 明细时间：${parsed.min_time} ~ ${parsed.max_time}`
+                            : `推荐窗口：${parsed.suggested_window.label}`);
 
                     csvWindowStartEl.value = parsed.suggested_window.start_input;
                     csvWindowEndEl.value = parsed.suggested_window.end_input;
@@ -1779,8 +1788,8 @@
                 rows.forEach((row, idx) => {
                     const fields = {
                         model_name: row.target_model,
-                        upstream_raw_cost: row.raw_cost.toFixed(4),
-                        upstream_request_count: String(row.row_count),
+                        upstream_raw_cost: row.raw_cost.toFixed(6),
+                        upstream_request_count: String(row.request_count ?? row.row_count ?? 0),
                         upstream_tokens: String(row.upstream_tokens),
                     };
                     Object.entries(fields).forEach(([k, v]) => {
