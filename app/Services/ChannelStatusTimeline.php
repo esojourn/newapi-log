@@ -9,6 +9,7 @@ use App\Models\ChannelStatusSample;
 use Cron\CronExpression;
 use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Database\Eloquent\Model;
+use Illuminate\Database\Query\Builder as QueryBuilder;
 use Illuminate\Support\Carbon;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Str;
@@ -61,6 +62,35 @@ class ChannelStatusTimeline
                         ->upsert($metadata, ['channel_id'], ['priority', 'weight', 'updated_at']);
                 });
             });
+
+        $this->syncDeletedChannels($onlyChannelId);
+    }
+
+    private function monitoredChannels(): QueryBuilder
+    {
+        // 先按各表的渠道索引归并，避免将每轮采样逐条送入 UNION 去重。
+        $ids = ChannelStatusSample::query()->select('channel_id')->groupBy('channel_id')
+            ->union(ChannelMonitorLog::query()->select('channel_id')->groupBy('channel_id'))
+            ->union(ChannelRecoveryLog::query()->select('channel_id')->groupBy('channel_id'));
+
+        return DB::connection('alerts')->query()->fromSub($ids, 'monitored_channels');
+    }
+
+    /** 关闭自动封禁并不代表渠道已删除。只按 ID 核对，保留原始采样和日志。 */
+    private function syncDeletedChannels(?int $onlyChannelId): void
+    {
+        $ids = $this->monitoredChannels()
+            ->when($onlyChannelId !== null, fn ($query) => $query->where('channel_id', $onlyChannelId))
+            ->pluck('channel_id');
+        $alerts = DB::connection('alerts');
+        foreach ($ids->chunk(500) as $batch) {
+            $existing = DB::table('channels')->whereIn('id', $batch)->pluck('id');
+            $deleted = $batch->diff($existing)->map(fn ($id) => ['channel_id' => $id]);
+            $alerts->transaction(function () use ($alerts, $existing, $deleted) {
+                $alerts->table('channel_timeline_exclusions')->whereIn('channel_id', $existing)->delete();
+                $alerts->table('channel_timeline_exclusions')->insertOrIgnore($deleted->all());
+            });
+        }
     }
 
     public function build(array $filters, ChannelRecoverySetting $settings): array
@@ -72,11 +102,10 @@ class ChannelStatusTimeline
         $start = $end->copy()->subSeconds(self::RANGES[$range]['seconds']);
         $channelId = $filters['timeline_channel_id'] ?? null;
 
-        // 本地记录决定展示范围；页面无需连接外部数据库。按渠道独立分页。
-        $ids = ChannelStatusSample::query()->select('channel_id')
-            ->union(ChannelMonitorLog::query()->select('channel_id'))
-            ->union(ChannelRecoveryLog::query()->select('channel_id'));
-        $channels = DB::connection('alerts')->query()->fromSub($ids, 'monitored_channels')
+        // 在排序和分页前排除已确认删除的渠道，页面无需连接外部数据库。
+        $deleted = DB::connection('alerts')->table('channel_timeline_exclusions')->select('channel_id');
+        $channels = $this->monitoredChannels()
+            ->whereNotIn('monitored_channels.channel_id', $deleted)
             ->leftJoin('channel_monitor_metadata as channel_sort', 'monitored_channels.channel_id', '=', 'channel_sort.channel_id')
             ->when($channelId, fn ($query) => $query->where('monitored_channels.channel_id', $channelId))
             ->orderByRaw('channel_sort.priority IS NULL ASC')

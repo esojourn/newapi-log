@@ -102,6 +102,53 @@ class ChannelStatusTimelineTest extends TestCase
         $this->assertSame(80, $metadata->first()->weight);
     }
 
+    public function test_deleted_channels_are_hidden_before_pagination_without_removing_history(): void
+    {
+        foreach (array_merge(range(1, 25), [135]) as $id) {
+            DB::table('channels')->insert([
+                'id' => $id, 'name' => '渠道 ' . $id, 'status' => 1, 'auto_ban' => 1,
+                'priority' => $id === 135 ? 100 : 0, 'key' => 'secret',
+            ]);
+        }
+        $timeline = app(ChannelStatusTimeline::class);
+        $timeline->capture(ChannelRecoverySetting::current(), null);
+        $this->monitor('11:10', ['channel_id' => 135]);
+        $this->recovery('11:20', ['channel_id' => 135]);
+        $this->assertSame(135, $this->timeline()['rows'][0]['id']);
+
+        DB::table('channels')->where('id', 135)->delete();
+        DB::table('channels')->where('id', 1)->update(['auto_ban' => 0]);
+        $timeline->capture(ChannelRecoverySetting::current(), null);
+
+        DB::enableQueryLog();
+        $response = $this->withSession(['admin_authenticated' => true])->get('/admin/channel-recovery')->assertOk();
+        $this->assertSame(range(1, 25), array_column($response->viewData('timeline')['rows'], 'id'));
+        $this->assertSame(25, $response->viewData('timeline')['channels']->total());
+        $this->assertSame(135, $response->viewData('monitorLogs')->first()->channel_id);
+        $this->assertSame(135, $response->viewData('logs')->first()->channel_id);
+        $this->assertSame(1, ChannelStatusSample::where('channel_id', 135)->count());
+        $this->get('/admin/channel-recovery?timeline_channel_id=135&timeline_end=2026-10-06T11:30')
+            ->assertOk()->assertSee('没有该渠道的状态记录。');
+        $this->assertSame([], DB::getQueryLog());
+        Http::assertNothingSent();
+    }
+
+    public function test_capture_reconciles_legacy_channels_only_within_its_scope_even_when_no_channels_remain(): void
+    {
+        $this->monitor('11:10', ['channel_id' => 2]);
+        $this->recovery('11:20', ['channel_id' => 4]);
+        $timeline = app(ChannelStatusTimeline::class);
+        $timeline->capture(ChannelRecoverySetting::current(), 2);
+        $this->assertSame([4], array_column($this->timeline()['rows'], 'id'));
+
+        $timeline->capture(ChannelRecoverySetting::current(), null);
+        $this->assertSame([], $this->timeline()['rows']);
+
+        DB::table('channels')->insert(['id' => 2, 'name' => '渠道', 'status' => 2, 'auto_ban' => 1, 'key' => 'secret']);
+        $timeline->capture(ChannelRecoverySetting::current(), 2);
+        $this->assertSame([2], array_column($this->timeline()['rows'], 'id'));
+    }
+
     public function test_channels_are_sorted_by_priority_and_weight_before_pagination(): void
     {
         foreach (range(1, 27) as $id) {
