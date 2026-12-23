@@ -72,7 +72,7 @@ class ChannelCostCsvParser
      *     }>
      * }
      */
-    public function parse(string $filePath, ?string $originalFilename = null): array
+    public function parse(string $filePath, ?string $originalFilename = null, bool $forSupplier = false): array
     {
         if (!is_file($filePath) || !is_readable($filePath)) {
             throw new InvalidArgumentException('无法读取上传的 CSV 文件。');
@@ -134,6 +134,9 @@ class ChannelCostCsvParser
             $origCol = $columnMap['original_cost'] ?? null;
             $timeCol = $columnMap['time'] ?? null;
             $keyCol = $columnMap['api_key'] ?? null;
+            if ($forSupplier && $keyCol !== null && $this->normalizeHeader($headers[$keyCol]) === 'api key') {
+                throw new InvalidArgumentException('供应商账单请使用 API Key Name 列，勿上传密钥原文。');
+            }
             $reqCol = $columnMap['requests'] ?? null;
             $inCol = $columnMap['input_tokens'] ?? null;
             $outCol = $columnMap['output_tokens'] ?? null;
@@ -163,6 +166,9 @@ class ChannelCostCsvParser
 
                 $orig = $origCol !== null ? ($this->parseAmount($row[$origCol] ?? null) ?? 0.0) : 0.0;
                 $apiKey = $keyCol !== null && isset($row[$keyCol]) ? trim((string) $row[$keyCol]) : '';
+                if ($forSupplier && (preg_match('/^sk-/i', $apiKey) || mb_strlen($apiKey) > 255 || mb_strlen($model) > 255)) {
+                    throw new InvalidArgumentException('请使用 API Key 名称，勿上传密钥原文。名称和模型名最长 255 个字符。');
+                }
                 $rowRequests = $hasRequestCount ? $this->parseNonNegativeInt($row[$reqCol] ?? null) : 1;
 
                 $timeSpan = null;
@@ -269,7 +275,7 @@ class ChannelCostCsvParser
                 'csv_model' => $g['csv_model'],
                 'row_count' => $g['row_count'],
                 'request_count' => $g['request_count'],
-                'billed_cost' => round($g['billed_cost'], 6),
+                'billed_cost' => round($g['billed_cost'], $forSupplier ? 8 : 6),
                 'original_cost' => round($g['original_cost'], 6),
                 'upstream_tokens' => $g['upstream_tokens'],
                 'min_time' => $g['min_ts'] !== null

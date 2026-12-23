@@ -16,11 +16,15 @@ class ChannelCostRecord extends Model
     public const SOURCE_MANUAL = 'manual';
     public const SOURCE_CSV = 'csv';
 
+    // 供应商明细保留八位小数，避免逐模型按四位取整后整单产生累计误差。
+    public const BILL_PRECISION = 8;
+
     protected $connection = 'alerts';
 
     protected $table = 'channel_cost_records';
 
     protected $fillable = [
+        'supplier_bill_id',
         'channel_id',
         'channel_name',
         'model_name',
@@ -76,9 +80,9 @@ class ChannelCostRecord extends Model
     /**
      * 按上游渠道倍率折算上游实际花费金额。
      */
-    public static function applyUpstreamMultiplier(float $rawCost, float $multiplier): float
+    public static function applyUpstreamMultiplier(float $rawCost, float $multiplier, int $precision = 4): float
     {
-        return round($rawCost * $multiplier, 4);
+        return round($rawCost * $multiplier, $precision);
     }
 
     /**

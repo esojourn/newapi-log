@@ -188,12 +188,14 @@ cd /path/to/newapi-log
 git pull
 composer install --no-dev --optimize-autoloader
 
-# 只有新增了预警相关迁移时才需要，同样不能省参数
+# 本地 alerts 库用于预警、渠道监控和成本账单，更新时保留两个限定参数
 php artisan migrate --database=alerts --path=database/migrations/alerts
 
 php artisan config:clear && php artisan cache:clear && php artisan route:clear && php artisan view:clear
 # 如果用了第 6 步的缓存优化，这里再 config:cache / route:cache / view:cache 一遍
 ```
+
+启用[供应商 CSV 导入](supplier-costs.md)前，请确认本地迁移已执行。供应商配置、Key 名称映射和账单均保存在 alerts 库。上传较大的消费明细时，请同步检查 PHP 和反向代理的文件大小限制。
 
 服务使用外部只读查询 + 一个 SQLite 文件，不需要停机窗口，也没有队列 worker 要重启。
 如果启用了渠道自动恢复，还会通过 NewAPI 管理 API 测试和启用符合条件的渠道。

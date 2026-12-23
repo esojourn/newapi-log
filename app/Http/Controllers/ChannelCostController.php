@@ -3,8 +3,10 @@
 namespace App\Http\Controllers;
 
 use App\Models\ChannelCostRecord;
+use App\Models\ChannelCostSupplier;
 use App\Services\ChannelCostCsvParser;
 use App\Services\ChannelCostService;
+use App\Services\SupplierCostService;
 use Carbon\Carbon;
 use Illuminate\Http\Request;
 use InvalidArgumentException;
@@ -25,9 +27,10 @@ class ChannelCostController extends Controller
         $this->csvParser = $csvParser;
     }
 
-    public function index(Request $request)
+    public function index(Request $request, SupplierCostService $supplierCosts)
     {
         $filters = $request->validate([
+            'bill_id' => 'nullable|integer|min:1',
             'channel_id' => 'nullable|integer|min:1',
             'model_name' => 'nullable|string|max:255',
         ]);
@@ -59,6 +62,8 @@ class ChannelCostController extends Controller
         }
 
         return response()->view('admin.channel-costs', [
+            'suppliers' => ChannelCostSupplier::orderBy('name')->get(),
+            'supplierReports' => $supplierCosts->reports(isset($filters['bill_id']) ? (int) $filters['bill_id'] : null),
             'channels' => $channels,
             'channelNameMap' => $channelNameMap,
             'channelMultiplierMap' => $channelMultiplierMap,
@@ -558,6 +563,9 @@ class ChannelCostController extends Controller
     public function destroy(Request $request, int $record)
     {
         $recordModel = ChannelCostRecord::findOrFail($record);
+        if ($recordModel->supplier_bill_id !== null) {
+            return back()->withErrors(['bill' => '请在供应商汇总中整单删除或重新导入，避免账单缺项。']);
+        }
         $label = $recordModel->channel_name . ' · ' . $recordModel->model_name;
         $recordModel->delete();
 

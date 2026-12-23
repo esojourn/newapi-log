@@ -2,8 +2,10 @@
 
 namespace Tests\Feature;
 
+use App\Models\ChannelCostBill;
 use App\Models\ChannelCostMultiplier;
 use App\Models\ChannelCostRecord;
+use App\Models\ChannelCostSupplier;
 use App\Support\Quota;
 use Carbon\Carbon;
 use Illuminate\Database\Schema\Blueprint;
@@ -107,6 +109,10 @@ class ChannelCostsTest extends TestCase
                 'upstream_cost' => '10.5',
             ])->assertRedirect('/admin/login');
             $this->post('/admin/channel-costs/csv-preview', ['channel_id' => 1])->assertRedirect('/admin/login');
+            $this->post('/admin/channel-costs/suppliers')->assertRedirect('/admin/login');
+            $this->post('/admin/channel-costs/suppliers/1/preview')->assertRedirect('/admin/login');
+            $this->post('/admin/channel-costs/suppliers/1/import')->assertRedirect('/admin/login');
+            $this->delete('/admin/channel-costs/bills/1')->assertRedirect('/admin/login');
             $this->post('/admin/channel-costs/batch-preview', ['channel_id' => 1])->assertRedirect('/admin/login');
             $this->post('/admin/channel-costs/import', ['channel_id' => 1])->assertRedirect('/admin/login');
             $this->postJson('/admin/channel-costs/channel-multiplier', [
@@ -946,6 +952,210 @@ class ChannelCostsTest extends TestCase
         } finally {
             Carbon::setTestNow();
         }
+    }
+
+    private function supplierFixture(): string
+    {
+        DB::table('channels')->insert([
+            ['id' => 1, 'name' => 'pik-default'],
+            ['id' => 2, 'name' => 'pik-op5'],
+            ['id' => 3, 'name' => 'pik-excluded'],
+            ['id' => 4, 'name' => 'extra'],
+            ['id' => 5, 'name' => 'WW-other'],
+        ]);
+        $response = $this->withSession(['admin_authenticated' => true])
+            ->postJson('/admin/channel-costs/suppliers', [
+                'name' => 'PIK', 'prefix' => 'PIK-', 'channel_ids' => [1, 2, 4],
+            ])->assertOk()->assertDontSee('mappings');
+
+        return '/admin/channel-costs/suppliers/' . $response->json('supplier.id');
+    }
+
+    private function supplierPost(string $path, string $rows, ?array $choices = null, array $extra = [])
+    {
+        $csv = "Time,API Key Name,Model,Billed Cost,Rate Multiplier,Original Cost\n" . $rows;
+        $input = ['csv_file' => UploadedFile::fake()->createWithContent('bill.csv', $csv)];
+        if ($choices !== null) {
+            $input += [
+                'choices' => json_encode($choices),
+                'window_start_at' => '2026-12-01T00:00',
+                'window_end_at' => '2026-12-07T12:00',
+                'remember' => '1',
+            ];
+        }
+
+        return $this->post($path . ($choices === null ? '/preview' : '/import'), $extra + $input, ['Accept' => 'application/json']);
+    }
+
+    public function test_supplier_preview_limits_candidates_and_recommends_without_assigning(): void
+    {
+        $path = $this->supplierFixture();
+        DB::table('channels')->insert(['id' => 6, 'name' => 'PiK-new']);
+        $this->insertLog('2026-12-02 12:00', 1, 'shared', 1000, 1, 1);
+        $this->insertLog('2026-12-02 12:00', 2, 'shared', 1000, 1, 1);
+        $this->insertLog('2026-12-02 12:00', 3, 'only', 1000, 1, 1);
+        $this->insertLog('2026-12-02 12:00', 4, 'only', 1000, 1, 1);
+        $rows = implode("\n", [
+            '2026-12-01T00:00,pik-default,shared,4',
+            '2026-12-02T10:00,unknown,shared,3',
+            '2026-12-03T10:00,alt,only,2',
+            '2026-12-03T10:00,,none,1',
+        ]);
+        $response = $this->supplierPost($path, $rows)->assertOk()
+            ->assertJsonPath('parsed.groups.0.channel_id', 1)
+            ->assertJsonPath('parsed.groups.1.channel_id', null)
+            ->assertJsonPath('parsed.groups.1.suggested_id', null)
+            ->assertJsonPath('parsed.groups.2.suggested_id', 4)
+            ->assertJsonPath('parsed.groups.2.channel_id', null)
+            ->assertJsonPath('parsed.groups.3.channel_id', null)
+            ->assertDontSee('sk-upstream-super-secret');
+        $this->assertSame([1, 2, 4, 6], array_column($response->json('channels'), 'id'));
+        $this->assertCount(3, $response->json('usage'));
+        $this->assertSame(0, ChannelCostBill::count());
+        $this->postJson('/admin/channel-costs/suppliers', [
+            'name' => 'WW', 'prefix' => 'ww-', 'channel_ids' => [4, 5],
+        ])->assertStatus(422);
+        $this->supplierPost($path, '2026-12-01,sk-test-should-not-persist,m,1')
+            ->assertStatus(422)->assertDontSee('sk-test-should-not-persist');
+    }
+
+    public function test_supplier_bill_separates_same_model_merges_aliases_and_remembers_mappings(): void
+    {
+        $path = $this->supplierFixture();
+        ChannelCostMultiplier::create(['channel_id' => 1, 'upstream_multiplier' => 0.5]);
+        ChannelCostMultiplier::create(['channel_id' => 2, 'upstream_multiplier' => 1.2]);
+        $this->insertLog('2026-12-01 00:00', 1, 'local', 1000000, 3, 5);
+        $this->insertLog('2026-12-02 09:00', 2, 'local', 2000000, 10, 20);
+        $this->insertLog('2026-12-07 12:00', 2, 'local', 9000000, 1, 1);
+        $rows = implode("\n", [
+            '2026-12-02,pik-default,shared,5,1.5,3.33',
+            '2026-12-02,alias,shared,3,1.1,2.73',
+            '2026-12-02,alias,other,1,1,1',
+        ]);
+        $choices = [
+            ['key' => 'pik-default', 'model' => 'shared', 'channel_id' => 2, 'target_model' => 'local'],
+            ['key' => 'alias', 'model' => 'shared', 'channel_id' => 1, 'key_channel_id' => 1, 'target_model' => 'local'],
+            ['key' => 'alias', 'model' => 'other', 'channel_id' => 2, 'key_channel_id' => 1, 'target_model' => 'local'],
+        ];
+        $billId = $this->supplierPost($path, $rows, $choices, ['upstream_multiplier' => 9, 'local_cost' => 999])
+            ->assertOk()->json('bill_id');
+        $records = ChannelCostRecord::all()->keyBy('channel_id');
+        $this->assertCount(2, $records);
+        $this->assertEquals(1.5, $records[1]->upstream_cost);
+        $this->assertEquals(7.2, $records[2]->upstream_cost);
+        $this->assertEquals(12, $records[2]->local_cost);
+        $this->assertSame(1, $records[2]->request_count);
+        $this->assertSame(2, $records[2]->upstream_request_count);
+        $this->assertEquals($billId, $records[2]->supplier_bill_id);
+        $this->supplierPost($path, $rows . "\n2026-12-02,alias,new,0.5")
+            ->assertOk()->assertJsonPath('parsed.groups.0.channel_id', 2)
+            ->assertJsonPath('parsed.groups.0.target_model', 'local')
+            ->assertJsonPath('parsed.groups.2.channel_id', 2)
+            ->assertJsonPath('parsed.groups.3.channel_id', 1);
+        $reports = $this->get('/admin/channel-costs')->assertOk()->assertSee('供应商利润汇总')
+            ->assertSee('查看整单')->assertDontSee('sk-upstream-super-secret')->viewData('supplierReports');
+        $this->assertEquals(9.3, $reports[1]['totals']['profit']);
+        $this->assertEquals(51.67, $reports[1]['totals']['profit_rate']);
+
+        $this->postJson('/admin/channel-costs/suppliers', [
+            'id' => 1, 'name' => 'PIK', 'prefix' => 'pik-', 'channel_ids' => [1, 4],
+        ])->assertOk();
+        $this->supplierPost($path, $rows)->assertOk()->assertJsonPath('parsed.groups.0.channel_id', null)
+            ->assertJsonPath('parsed.groups.0.match', '原渠道已失效');
+    }
+
+    public function test_supplier_unassigned_costs_and_confirmed_replacement_do_not_touch_other_records(): void
+    {
+        $path = $this->supplierFixture();
+        $rows = "2026-12-02,pik-default,model,3\n2026-12-02,unmatched,other,1.5";
+        $choices = [
+            ['key' => 'pik-default', 'model' => 'model', 'channel_id' => 1, 'target_model' => 'model'],
+            ['key' => 'unmatched', 'model' => 'other', 'channel_id' => null, 'target_model' => 'other'],
+        ];
+        $id = $this->supplierPost($path, $rows, $choices)->assertOk()->json('bill_id');
+        $this->assertCount(1, ChannelCostRecord::all());
+        $this->delete('/admin/channel-costs/' . ChannelCostRecord::first()->id)->assertSessionHasErrors('bill');
+        $this->assertSame(1, ChannelCostRecord::count());
+        $reports = $this->get('/admin/channel-costs')->assertOk()->assertSee('unmatched')->viewData('supplierReports');
+        $this->assertNull($reports[1]['totals']['profit']);
+        $this->assertEquals(4.5, $reports[1]['totals']['upstream']);
+
+        $this->post('/admin/channel-costs/import', [
+            'channel_id' => 1, 'window_start_at' => '2026-12-01T00:00', 'window_end_at' => '2026-12-07T12:00',
+            'items' => [['model_name' => 'model', 'upstream_raw_cost' => 9]],
+        ])->assertSessionHasNoErrors();
+        $this->assertSame(2, ChannelCostRecord::count());
+        $this->supplierPost($path, $rows, null, [
+            'window_start_at' => '2026-12-01T00:00', 'window_end_at' => '2026-12-07T12:00',
+        ])->assertJsonPath('existing_bill_id', $id);
+        $choices[0]['channel_id'] = 2;
+        $choices[1]['channel_id'] = 4;
+        $this->supplierPost($path, $rows, $choices)->assertStatus(422);
+        $newId = $this->supplierPost($path, $rows, $choices, ['replace_bill_id' => $id])->assertOk()->json('bill_id');
+        $this->assertNotEquals($newId, $id);
+        $this->assertCount(1, ChannelCostBill::all());
+        $this->assertSame([], ChannelCostBill::first()->unassigned);
+        $this->assertSame(3, ChannelCostRecord::count());
+        $this->assertSame(0, ChannelCostRecord::where('supplier_bill_id', $id)->count());
+        $this->delete('/admin/channel-costs/bills/' . $newId)->assertRedirect('/admin/channel-costs');
+        $this->assertSame(1, ChannelCostRecord::count());
+        $this->assertEquals(9, ChannelCostRecord::first()->upstream_cost);
+    }
+
+    public function test_supplier_import_validates_full_scope_and_preserves_bill_precision(): void
+    {
+        $path = $this->supplierFixture();
+        $rows = "2026-12-02,shared,a,0.12345678\n2026-12-02,shared,b,0.12345678";
+        $choices = [
+            ['key' => 'shared', 'model' => 'a', 'channel_id' => 1, 'target_model' => 'a'],
+            ['key' => 'shared', 'model' => 'b', 'channel_id' => 5, 'target_model' => 'b'],
+        ];
+        $this->supplierPost($path, $rows, $choices)->assertStatus(422);
+        $this->supplierPost($path, $rows, [$choices[0]])->assertStatus(422);
+        $this->assertSame(0, ChannelCostBill::count());
+        $this->assertSame(0, ChannelCostRecord::count());
+        $this->assertNull(ChannelCostSupplier::first()->mappings);
+
+        $choices[1]['channel_id'] = 2;
+        $choices[1]['multiplier'] = 2;
+        $this->supplierPost($path, $rows, $choices)->assertStatus(422);
+        $choices[1]['multiplier'] = 1;
+        $this->supplierPost($path, $rows, $choices, ['remember' => '0'])->assertOk();
+        $this->assertNull(ChannelCostSupplier::first()->mappings);
+        $record = ChannelCostRecord::first();
+        $this->post('/admin/channel-costs/' . $record->id . '/recalculate')->assertSessionHasNoErrors();
+        $this->assertEquals(0.12345678, $record->fresh()->upstream_cost);
+        $report = $this->get('/admin/channel-costs')->assertOk()->viewData('supplierReports')[1];
+        $this->assertEquals(0.2469, $report['totals']['upstream']);
+    }
+
+    public function test_supplier_bills_are_scoped_by_supplier_and_window_even_when_all_rows_are_unassigned(): void
+    {
+        $path = $this->supplierFixture();
+        $secondId = $this->postJson('/admin/channel-costs/suppliers', [
+            'name' => 'WW', 'prefix' => 'ww-', 'channel_ids' => [5],
+        ])->assertOk()->json('supplier.id');
+        $second = '/admin/channel-costs/suppliers/' . $secondId;
+        $rows = '2026-12-02,shared,model,3';
+        $choices = [
+            ['key' => 'shared', 'model' => 'model', 'channel_id' => 1, 'target_model' => 'model'],
+        ];
+        $this->supplierPost($path, $rows, $choices)->assertOk();
+        $this->supplierPost($second, $rows)->assertOk()->assertJsonPath('parsed.groups.0.channel_id', null);
+        $choices[0]['channel_id'] = null;
+        $this->supplierPost($second, $rows, $choices)->assertOk();
+        $older = $this->supplierPost($second, '2026-11-29,shared,model,5', $choices, [
+            'window_start_at' => '2026-11-29T00:00', 'window_end_at' => '2026-12-01T00:00',
+        ])->assertOk()->json('bill_id');
+        $latest = $this->get('/admin/channel-costs')->assertOk()->viewData('supplierReports');
+        $this->assertCount(2, $latest);
+        $this->assertEquals(3, $latest[1]['totals']['upstream']);
+        $this->assertEquals(3, $latest[$secondId]['totals']['pending']);
+        $this->assertCount(0, $latest[$secondId]['channels']);
+        $this->assertCount(1, ChannelCostRecord::all());
+        $historical = $this->get('/admin/channel-costs?bill_id=' . $older)->assertOk()->viewData('supplierReports');
+        $this->assertEquals(5, $historical[$secondId]['totals']['upstream']);
+        $this->assertEquals(3, $historical[1]['totals']['upstream']);
     }
 
     private function insertLog(

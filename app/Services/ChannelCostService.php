@@ -363,26 +363,33 @@ class ChannelCostService
             return [];
         }
 
-        $empty = $this->formatUsageRow(null);
-        $result = [];
-        foreach ($models as $m) {
-            $result[$m] = $empty;
+        $usage = $this->queryUsageByChannelAndModel([$channelId], $models, $windowStart, $windowEnd);
+
+        return array_replace(array_fill_keys($models, $this->formatUsageRow(null)), $usage[$channelId] ?? []);
+    }
+
+    /** 先在只读库一次统计全部目标，再开启本地写事务。结果按渠道 ID、本站模型名索引。 */
+    public function queryUsageByChannelAndModel(array $channelIds, array $models, Carbon $windowStart, Carbon $windowEnd): array
+    {
+        if (!$channelIds || !$models) {
+            return [];
         }
 
         $query = DB::table('logs')
             ->where('created_at', '>=', $windowStart->timestamp)
             ->where('created_at', '<', $windowEnd->timestamp)
-            ->where('channel_id', $channelId)
+            ->whereIn('channel_id', $channelIds)
             ->whereIn('model_name', $models)
-            ->groupBy('model_name')
-            ->selectRaw('model_name')
+            ->groupBy('channel_id', 'model_name')
+            ->select(['channel_id', 'model_name'])
             ->selectRaw('COUNT(*) as request_count')
             ->selectRaw('COALESCE(SUM(quota), 0) as total_quota')
             ->selectRaw('COALESCE(SUM(completion_tokens), 0) as total_completion_tokens');
 
         $rows = $this->statsController->appendCacheTokenTotals($query)->get();
+        $result = [];
         foreach ($rows as $row) {
-            $result[(string) $row->model_name] = $this->formatUsageRow($row);
+            $result[(int) $row->channel_id][(string) $row->model_name] = $this->formatUsageRow($row);
         }
 
         return $result;
@@ -406,6 +413,7 @@ class ChannelCostService
         }
 
         $rows = ChannelCostRecord::query()
+            ->whereNull('supplier_bill_id')
             ->where('channel_id', $channelId)
             ->whereIn('model_name', $models)
             ->where('window_start_at', $windowStart->toDateTimeString())
@@ -626,7 +634,9 @@ class ChannelCostService
         array $items,
         string $duplicateMode = 'update',
         ?string $defaultNote = null,
-        ?float $upstreamMultiplier = null
+        ?float $upstreamMultiplier = null,
+        ?int $supplierBillId = null,
+        ?array $supplierUsage = null
     ): array {
         // 合并映射到同一个我方模型的条目，避免重复统计我方同期消耗
         $merged = [];
@@ -675,7 +685,7 @@ class ChannelCostService
         }
 
         $modelNames = array_keys($merged);
-        $usageByModel = $this->queryLocalUsageByModels($channelId, $modelNames, $windowStart, $windowEnd);
+        $usageByModel = $supplierUsage ?? $this->queryLocalUsageByModels($channelId, $modelNames, $windowStart, $windowEnd);
         $channelName = $this->resolveChannelName($channelId);
         $windowDays = max(1, (int) ceil($windowStart->diffInSeconds($windowEnd) / 86400));
         $queriedAt = $windowEnd->copy();
@@ -702,6 +712,7 @@ class ChannelCostService
             $windowStart,
             $windowEnd,
             $duplicateMode,
+            $supplierBillId,
             $cleanDefaultNote,
             $upstreamMultiplier,
             &$stats
@@ -718,15 +729,17 @@ class ChannelCostService
                 ? []
                 : $this->findExistingWindowRecordMap($channelId, array_keys($merged), $windowStart, $windowEnd);
 
+            $precision = $supplierBillId === null ? 4 : ChannelCostRecord::BILL_PRECISION;
             foreach ($merged as $model => $entry) {
                 $usage = $usageByModel[$model] ?? $this->formatUsageRow(null);
                 $noteText = $entry['notes'] !== []
                     ? Str::limit(implode('；', $entry['notes']), 500, '')
                     : $cleanDefaultNote;
-                $rawCost = round($entry['upstream_raw_cost'], 4);
-                $effectiveUpstreamCost = ChannelCostRecord::applyUpstreamMultiplier($rawCost, $multiplier);
+                $rawCost = round($entry['upstream_raw_cost'], $precision);
+                $effectiveUpstreamCost = ChannelCostRecord::applyUpstreamMultiplier($rawCost, $multiplier, $precision);
 
                 $payload = [
+                    'supplier_bill_id' => $supplierBillId,
                     'channel_id' => $channelId,
                     'channel_name' => $channelName,
                     'model_name' => $model,
@@ -790,10 +803,11 @@ class ChannelCostService
         $rawUpstream = $record->upstream_raw_cost !== null
             ? (float) $record->upstream_raw_cost
             : (float) $record->upstream_cost;
-        $effectiveUpstream = ChannelCostRecord::applyUpstreamMultiplier($rawUpstream, $currentMultiplier);
+        $precision = $record->supplier_bill_id === null ? 4 : ChannelCostRecord::BILL_PRECISION;
+        $effectiveUpstream = ChannelCostRecord::applyUpstreamMultiplier($rawUpstream, $currentMultiplier, $precision);
 
         $record->fill([
-            'upstream_raw_cost' => round($rawUpstream, 4),
+            'upstream_raw_cost' => round($rawUpstream, $precision),
             'upstream_multiplier' => $currentMultiplier,
             'upstream_cost' => $effectiveUpstream,
             'local_quota' => $usage['local_quota'],

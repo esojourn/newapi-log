@@ -59,16 +59,16 @@
             </div>
         @endif
 
-        {{-- 总览 KPI 卡片（基于当前筛选下各渠道×模型的最新一次 7 天快照） --}}
+        {{-- 总览 KPI 卡片（基于当前筛选下各渠道×模型的最新一次快照） --}}
         <section class="grid grid-cols-1 md:grid-cols-3 lg:grid-cols-5 gap-4" aria-label="成本对比总览">
             <div class="bg-white rounded-lg shadow p-5">
-                <div class="text-sm text-gray-500">已对比渠道 × 模型</div>
+                <div class="text-sm text-gray-500">已分配渠道 × 模型</div>
                 <div class="text-2xl font-bold text-gray-800 mt-1">{{ number_format($summary['pair_count']) }} 组</div>
                 <div class="text-xs text-gray-400 mt-1">累计录入 {{ number_format($summary['record_count']) }} 条台账</div>
             </div>
             <div class="bg-white rounded-lg shadow p-5">
                 <div class="text-sm text-gray-500">
-                    最新 7 天我方消耗
+                    渠道快照我方消耗
                     <span class="ml-1 px-1.5 py-0.5 text-xs rounded bg-blue-50 text-blue-700 font-medium">×{{ rtrim(rtrim(number_format($localCostMultiplier, 4, '.', ''), '0'), '.') }}</span>
                 </div>
                 <div class="text-2xl font-bold text-gray-800 mt-1">${{ number_format($summary['total_local_cost'], 4) }}</div>
@@ -77,7 +77,7 @@
                 </div>
             </div>
             <div class="bg-white rounded-lg shadow p-5">
-                <div class="text-sm text-gray-500">最新 7 天上游花费</div>
+                <div class="text-sm text-gray-500">渠道快照上游花费</div>
                 <div class="text-2xl font-bold text-gray-800 mt-1">${{ number_format($summary['total_upstream_cost'], 4) }}</div>
                 <div class="text-xs text-gray-400 mt-1">
                     单位成本 {{ $summary['upstream_unit_cost'] === null ? '-' : '$' . number_format($summary['upstream_unit_cost'], 4) . '/1M' }}
@@ -173,22 +173,27 @@
                 <div>
                     <h2 id="entry-heading" class="text-lg font-semibold text-gray-800">录入上游消费数据</h2>
                     <p id="entryModeSubtitle" class="text-xs text-gray-500 mt-1">
-                        我方消耗自动按 ×{{ $localMultLabel }} 倍率折算；每个上游渠道支持独立倍率并持久化保存。
+                        本站收入按 ×{{ $localMultLabel }} 折算。每个渠道可单独设置采购倍率。
                     </p>
                 </div>
-                <div class="inline-flex rounded-md shadow-sm" role="tablist" aria-label="数据录入方式">
-                    <button type="button" id="tabManualBtn" role="tab" aria-selected="true"
-                        class="entry-tab-btn px-3.5 py-1.5 text-sm font-medium border rounded-l-md alz-btn-active">
+                <div class="inline-flex flex-wrap rounded-md shadow-sm" role="tablist" aria-label="数据录入方式">
+                    <button type="button" id="tabSupplierBtn" role="tab" aria-selected="true"
+                        class="entry-tab-btn px-3 py-1.5 text-sm font-medium border rounded-l-md alz-btn-active">
+                        供应商 CSV
+                    </button>
+                    <button type="button" id="tabManualBtn" role="tab" aria-selected="false"
+                        class="entry-tab-btn px-3 py-1.5 text-sm font-medium border border-l-0 bg-white text-gray-700 border-gray-300 alz-btn-day">
                         手工录入
                     </button>
                     <button type="button" id="tabCsvBtn" role="tab" aria-selected="false"
                         class="entry-tab-btn px-3.5 py-1.5 text-sm font-medium border border-l-0 rounded-r-md bg-white text-gray-700 border-gray-300 alz-btn-day">
-                        CSV 文件上传
+                        单渠道 CSV
                     </button>
                 </div>
             </div>
 
-            <div id="manualEntryPanel">
+            @include('admin.channel-costs.supplier-import')
+            <div id="manualEntryPanel" class="hidden">
             <form method="POST" action="{{ route('admin.channel-costs.store') }}" class="space-y-4" id="costEntryForm">
                 @csrf
                 @if ($filters['channel_id'])
@@ -480,6 +485,8 @@
             </div>
         </section>
 
+        @include('admin.channel-costs.supplier-reports')
+
         {{-- 筛选栏 --}}
         <section class="bg-white rounded-lg shadow px-5 py-4" aria-label="筛选条件">
             <form method="GET" action="{{ route('admin.channel-costs') }}" class="flex flex-wrap items-center gap-3 text-sm">
@@ -516,7 +523,7 @@
                 <div>
                     <h2 id="compare-heading" class="text-lg font-semibold text-gray-800">同模型跨渠道最新成本对比</h2>
                     <p class="text-xs text-gray-500 mt-0.5">
-                        每个「渠道 × 模型」取最近一次录入的 7 天快照；同一模型多个渠道按「上游单位成本（$/百万 Tokens）」由低到高排列。
+                        每个渠道和模型取最新窗口。同模型按上游单位成本升序排列。仅计入供应商的费用另列于供应商汇总。
                     </p>
                 </div>
             </div>
@@ -768,18 +775,22 @@
                                                 @endif
                                                 <button type="submit" class="alz-link hover:underline" title="按原统计窗口重新聚合我方日志">重算</button>
                                             </form>
-                                            <form method="POST" action="{{ route('admin.channel-costs.destroy', $record) }}" class="inline"
-                                                  onsubmit="return confirm('确认删除这条成本记录？');">
-                                                @csrf
-                                                @method('DELETE')
-                                                @if ($filters['channel_id'])
-                                                    <input type="hidden" name="filter_channel_id" value="{{ $filters['channel_id'] }}">
-                                                @endif
-                                                @if ($filters['model_name'])
-                                                    <input type="hidden" name="filter_model_name" value="{{ $filters['model_name'] }}">
-                                                @endif
-                                                <button type="submit" class="text-red-600 hover:underline">删除</button>
-                                            </form>
+                                            @if ($record->supplier_bill_id)
+                                                <a class="alz-link hover:underline" href="{{ route('admin.channel-costs', ['bill_id' => $record->supplier_bill_id]) }}#supplier-reports">查看整单</a>
+                                            @else
+                                                <form method="POST" action="{{ route('admin.channel-costs.destroy', $record) }}" class="inline"
+                                                      onsubmit="return confirm('确认删除这条成本记录？');">
+                                                    @csrf
+                                                    @method('DELETE')
+                                                    @if ($filters['channel_id'])
+                                                        <input type="hidden" name="filter_channel_id" value="{{ $filters['channel_id'] }}">
+                                                    @endif
+                                                    @if ($filters['model_name'])
+                                                        <input type="hidden" name="filter_model_name" value="{{ $filters['model_name'] }}">
+                                                    @endif
+                                                    <button type="submit" class="text-red-600 hover:underline">删除</button>
+                                                </form>
+                                            @endif
                                         </div>
                                     </td>
                                 </tr>
@@ -915,33 +926,29 @@
                 }
             }
 
-            const tabManualBtn = document.getElementById('tabManualBtn');
-            const tabCsvBtn = document.getElementById('tabCsvBtn');
-            const manualEntryPanel = document.getElementById('manualEntryPanel');
-            const csvImportPanel = document.getElementById('csvImportPanel');
-
+            const entryTabs = [
+                ['supplier', 'tabSupplierBtn', 'supplierPanel'],
+                ['manual', 'tabManualBtn', 'manualEntryPanel'],
+                ['csv', 'tabCsvBtn', 'csvImportPanel'],
+            ];
             function switchEntryTab(mode) {
-                const isCsv = mode === 'csv';
-                manualEntryPanel.classList.toggle('hidden', isCsv);
-                csvImportPanel.classList.toggle('hidden', !isCsv);
-
-                tabManualBtn.setAttribute('aria-selected', String(!isCsv));
-                tabCsvBtn.setAttribute('aria-selected', String(isCsv));
-
-                [
-                    { btn: tabManualBtn, active: !isCsv },
-                    { btn: tabCsvBtn, active: isCsv },
-                ].forEach(({ btn, active }) => {
-                    btn.classList.toggle('alz-btn-active', active);
-                    btn.classList.toggle('bg-white', !active);
-                    btn.classList.toggle('text-gray-700', !active);
-                    btn.classList.toggle('border-gray-300', !active);
-                    btn.classList.toggle('alz-btn-day', !active);
+                entryTabs.forEach(([name, buttonId, panelId]) => {
+                    const active = name === mode;
+                    const button = document.getElementById(buttonId);
+                    document.getElementById(panelId).classList.toggle('hidden', !active);
+                    button.setAttribute('aria-selected', String(active));
+                    button.classList.toggle('alz-btn-active', active);
+                    ['bg-white', 'text-gray-700', 'border-gray-300', 'alz-btn-day'].forEach(c => button.classList.toggle(c, !active));
                 });
             }
-
-            tabManualBtn.addEventListener('click', () => switchEntryTab('manual'));
-            tabCsvBtn.addEventListener('click', () => switchEntryTab('csv'));
+            entryTabs.forEach(([name, buttonId]) => {
+                document.getElementById(buttonId).addEventListener('click', () => switchEntryTab(name));
+            });
+            @if ($errors->any() && old('queried_at'))
+                switchEntryTab('manual');
+            @elseif ($errors->any() && old('items'))
+                switchEntryTab('csv');
+            @endif
 
             const channelEl = document.getElementById('entry_channel_id');
             const queriedAtEl = document.getElementById('entry_queried_at');
@@ -1804,6 +1811,8 @@
                 csvImportSubmitBtn.disabled = true;
                 csvImportSubmitBtn.textContent = '导入中...';
             });
+
+            @include('admin.channel-costs.supplier-script')
 
             // 趋势图初始化
             const trendData = @json($trend);
